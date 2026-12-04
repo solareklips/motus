@@ -1,9 +1,10 @@
-import { getDatabase } from "@netlify/database";
+import { getStore } from "@netlify/blobs";
 import { scryptSync, randomBytes, timingSafeEqual, createHash } from "node:crypto";
 
 export const config = { path: "/api/*" };
 
 const TEST_KEYS = ["hip_flexors", "hamstrings", "hip_rotators", "thoracic", "shoulders", "ankles", "squat_mobility", "lower_back"];
+const TOKEN_MAX_AGE_MS = 180 * 24 * 3600 * 1000; // log ind igen efter ca. 6 måneder
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
@@ -23,34 +24,57 @@ function verifyPassword(pw, stored) {
   return test.length === real.length && timingSafeEqual(test, real);
 }
 
-async function issueToken(db, userId) {
-  const token = randomBytes(32).toString("hex");
-  await db.sql`INSERT INTO auth_tokens (token_hash, user_id) VALUES (${sha(token)}, ${userId})`;
-  return token;
-}
+const clampInt = (v, min, max) => {
+  const n = Math.round(Number(v));
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : null;
+};
 
 function bearer(req) {
   const h = req.headers.get("authorization") || "";
   return h.startsWith("Bearer ") ? h.slice(7) : null;
 }
 
-async function currentUser(req, db) {
-  const token = bearer(req);
-  if (!token) return null;
-  const rows = await db.sql`
-    SELECT u.id, u.name, u.email
-    FROM auth_tokens t JOIN users u ON u.id = t.user_id
-    WHERE t.token_hash = ${sha(token)}`;
-  return rows[0] || null;
+// Tre "mapper" (stores) i Netlify Blobs:
+//  users    – én post pr. bruger (nøgle = hash af email)
+//  tokens   – login-tokens (nøgle = hash af token)
+//  userdata – tests og sessioner pr. bruger
+function stores() {
+  const open = (name) => getStore({ name, consistency: "strong" });
+  return { users: open("users"), tokens: open("tokens"), userdata: open("userdata") };
 }
 
-const clampInt = (v, min, max) => {
-  const n = Math.round(Number(v));
-  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : null;
-};
+async function issueToken(s, userKey) {
+  const token = randomBytes(32).toString("hex");
+  await s.tokens.setJSON(sha(token), { userKey, createdAt: Date.now() });
+  return token;
+}
+
+async function currentUser(req, s) {
+  const token = bearer(req);
+  if (!token) return null;
+  const rec = await s.tokens.get(sha(token), { type: "json" });
+  if (!rec) return null;
+  if (Date.now() - rec.createdAt > TOKEN_MAX_AGE_MS) {
+    await s.tokens.delete(sha(token));
+    return null;
+  }
+  const user = await s.users.get(rec.userKey, { type: "json" });
+  return user ? { key: rec.userKey, name: user.name, email: user.email } : null;
+}
+
+// Læs–ændr–skriv med konfliktbeskyttelse (prøver igen, hvis nogen nåede at gemme imellem)
+async function mutate(store, key, change) {
+  for (let i = 0; i < 4; i++) {
+    const cur = await store.getWithMetadata(key, { type: "json" });
+    const next = change(cur ? cur.data : { tests: [], workouts: [] });
+    const res = await store.setJSON(key, next, cur ? { onlyIfMatch: cur.etag } : { onlyIfNew: true });
+    if (res.modified) return next;
+  }
+  throw new Error("Kunne ikke gemme på grund af en konflikt.");
+}
 
 export default async (req) => {
-  const db = getDatabase();
+  const s = stores();
   const path = new URL(req.url).pathname.replace(/\/+$/, "");
   const method = req.method;
   let body = {};
@@ -70,56 +94,41 @@ export default async (req) => {
       if (!name) return json({ error: "Skriv dit navn." }, 400);
       if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return json({ error: "Ugyldig email." }, 400);
       if (password.length < 8) return json({ error: "Adgangskoden skal være mindst 8 tegn." }, 400);
-      const existing = await db.sql`SELECT id FROM users WHERE email = ${email}`;
-      if (existing.length) return json({ error: "Der findes allerede en bruger med den email." }, 409);
-      const rows = await db.sql`
-        INSERT INTO users (email, name, password_hash)
-        VALUES (${email}, ${name}, ${hashPassword(password)})
-        RETURNING id`;
-      return json({ token: await issueToken(db, rows[0].id) }, 201);
+      const userKey = sha(email);
+      const res = await s.users.setJSON(
+        userKey,
+        { email, name, passwordHash: hashPassword(password), createdAt: new Date().toISOString() },
+        { onlyIfNew: true }
+      );
+      if (!res.modified) return json({ error: "Der findes allerede en bruger med den email." }, 409);
+      return json({ token: await issueToken(s, userKey) }, 201);
     }
 
     // ---------- Log ind ----------
     if (method === "POST" && path === "/api/login") {
       const email = String(body.email || "").trim().toLowerCase();
       const password = String(body.password || "");
-      const rows = await db.sql`SELECT id, password_hash FROM users WHERE email = ${email}`;
-      if (!rows.length || !verifyPassword(password, rows[0].password_hash)) {
+      const userKey = sha(email);
+      const user = await s.users.get(userKey, { type: "json" });
+      if (!user || !verifyPassword(password, user.passwordHash)) {
         return json({ error: "Forkert email eller adgangskode." }, 401);
       }
-      return json({ token: await issueToken(db, rows[0].id) });
+      return json({ token: await issueToken(s, userKey) });
     }
 
     // ---------- Alt herunder kræver login ----------
-    const user = await currentUser(req, db);
+    const user = await currentUser(req, s);
     if (!user) return json({ error: "Ikke logget ind." }, 401);
 
     if (method === "POST" && path === "/api/logout") {
-      await db.sql`DELETE FROM auth_tokens WHERE token_hash = ${sha(bearer(req))}`;
+      await s.tokens.delete(sha(bearer(req)));
       return json({ ok: true });
     }
 
     // ---------- Hent alle brugerens data ----------
     if (method === "GET" && path === "/api/data") {
-      const tests = await db.sql`
-        SELECT scores, taken_at FROM mobility_tests
-        WHERE user_id = ${user.id} ORDER BY taken_at ASC`;
-      const workouts = await db.sql`
-        SELECT done_at, duration_sec, planned_min, exercise_count, areas, kind, exercise_name
-        FROM workouts WHERE user_id = ${user.id} ORDER BY done_at ASC`;
-      return json({
-        user: { name: user.name, email: user.email },
-        tests: tests.map((t) => ({ scores: t.scores, date: new Date(t.taken_at).toISOString() })),
-        workouts: workouts.map((w) => ({
-          date: new Date(w.done_at).toISOString(),
-          duration: w.duration_sec,
-          plannedDuration: w.planned_min,
-          exercises: w.exercise_count,
-          areas: w.areas,
-          type: w.kind,
-          exerciseName: w.exercise_name,
-        })),
-      });
+      const data = (await s.userdata.get(user.key, { type: "json" })) || { tests: [], workouts: [] };
+      return json({ user: { name: user.name, email: user.email }, tests: data.tests, workouts: data.workouts });
     }
 
     // ---------- Gem månedlig mobilitetstest ----------
@@ -130,9 +139,10 @@ export default async (req) => {
         if (v === null) return json({ error: "Ugyldige testresultater." }, 400);
         scores[k] = v;
       }
-      await db.sql`
-        INSERT INTO mobility_tests (user_id, scores)
-        VALUES (${user.id}, ${JSON.stringify(scores)}::jsonb)`;
+      await mutate(s.userdata, user.key, (d) => ({
+        ...d,
+        tests: [...d.tests, { scores, date: new Date().toISOString() }],
+      }));
       return json({ ok: true }, 201);
     }
 
@@ -141,15 +151,17 @@ export default async (req) => {
       const duration = clampInt(body.duration, 0, 6 * 3600);
       const exercises = clampInt(body.exercises, 1, 200);
       const planned = body.plannedDuration == null ? null : clampInt(body.plannedDuration, 0, 240);
-      const kind = body.type === "single" ? "single" : "session";
-      const areas = Array.isArray(body.areas)
-        ? body.areas.slice(0, 20).map((a) => String(a).slice(0, 40))
-        : [];
+      const type = body.type === "single" ? "single" : "session";
+      const areas = Array.isArray(body.areas) ? body.areas.slice(0, 20).map((a) => String(a).slice(0, 40)) : [];
       const exerciseName = body.exerciseName ? String(body.exerciseName).slice(0, 120) : null;
       if (duration === null || exercises === null) return json({ error: "Ugyldige data." }, 400);
-      await db.sql`
-        INSERT INTO workouts (user_id, duration_sec, planned_min, exercise_count, areas, kind, exercise_name)
-        VALUES (${user.id}, ${duration}, ${planned}, ${exercises}, ${JSON.stringify(areas)}::jsonb, ${kind}, ${exerciseName})`;
+      await mutate(s.userdata, user.key, (d) => ({
+        ...d,
+        workouts: [
+          ...d.workouts,
+          { date: new Date().toISOString(), duration, plannedDuration: planned, exercises, areas, type, exerciseName },
+        ],
+      }));
       return json({ ok: true }, 201);
     }
 
