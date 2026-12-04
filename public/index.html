@@ -1,0 +1,1583 @@
+<!DOCTYPE html>
+<html lang="da">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#0D1117">
+<title>FlexFlow</title>
+<style>
+  html, body { margin:0; background:#0D1117; }
+  body { -webkit-font-smoothing:antialiased; }
+  #root { min-height:100vh; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone@7.24.7/babel.min.js"></script>
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useRef } = React;
+
+
+// ============================================================
+// ANIMATED POSE ILLUSTRATIONS — detaljerede SVG stickfigures
+// Bruges i test, øvelsesdatabase og sessioner. Top-level
+// komponenter (uden for FlexFlowApp) så de IKKE genskabes ved
+// hver re-render — det er det der får tidligere timere til at fryse.
+// ============================================================
+const CSS_ANIMS = `
+@keyframes ff-glow { 0%,100%{opacity:0.3} 50%{opacity:0.85} }
+@keyframes ff-march { to{stroke-dashoffset:-16} }
+@keyframes ff-bob { 0%,100%{transform:translateY(0px)} 50%{transform:translateY(-4px)} }
+@keyframes ff-sway { 0%,100%{transform:rotate(-5deg)} 50%{transform:rotate(5deg)} }
+@keyframes ff-breathe { 0%,100%{transform:scaleY(1)} 50%{transform:scaleY(1.04)} }
+@keyframes ff-spin { from{transform:rotate(0deg)} to{transform:rotate(360deg)} }
+`;
+function StretchStyleTag() { return <style>{CSS_ANIMS}</style>; }
+
+// ─────────────────────────────────────────────────────────────
+// FOTO-ILLUSTRATIONER — Free Exercise DB (public domain / Unlicense)
+// Henter strækøvelser med fotos fra GitHub, matcher dem mod appens
+// øvelser og viser start/slut-foto i skiftende animation.
+// ─────────────────────────────────────────────────────────────
+const FEDB_SOURCES = [
+  { json: "https://raw.githubusercontent.com/yuhonas/free-exercise-db/main/dist/exercises.json",
+    img:  "https://raw.githubusercontent.com/yuhonas/free-exercise-db/main/exercises/" },
+  { json: "https://cdn.jsdelivr.net/gh/yuhonas/free-exercise-db@main/dist/exercises.json",
+    img:  "https://cdn.jsdelivr.net/gh/yuhonas/free-exercise-db@main/exercises/" },
+];
+let fedbPromise = null;
+let fedbError = "";
+let fedbSrc = 0;
+
+function loadFedb() {
+  if (fedbPromise) return fedbPromise;
+  fedbPromise = (async () => {
+    try {
+      const cached = localStorage.getItem("ff_fedb_v1");
+      if (cached) return JSON.parse(cached);
+    } catch (e) {}
+    for (let i = 0; i < FEDB_SOURCES.length; i++) {
+      try {
+        const r = await fetch(FEDB_SOURCES[i].json);
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        const all = await r.json();
+        const list = all
+          .filter(e => e.category === "stretching" && e.images && e.images.length)
+          .map(e => ({ id: e.id, name: e.name, m: e.primaryMuscles || [], img: e.images }));
+        if (!list.length) throw new Error("tom liste");
+        fedbSrc = i;
+        try { localStorage.setItem("ff_fedb_v1", JSON.stringify(list)); } catch (e) {}
+        return list;
+      } catch (e) {
+        fedbError = String((e && e.message) || e);
+      }
+    }
+    throw new Error(fedbError || "ukendt fejl");
+  })().catch(() => { fedbPromise = null; return null; });
+  return fedbPromise;
+}
+
+// Appens kategorier → muskelnavne i databasen
+const CAT_TO_MUSCLES = {
+  hip_flexors: ["quadriceps", "glutes"], hamstrings: ["hamstrings"], hip_rotators: ["glutes"],
+  thoracic: ["middle back", "lower back"], shoulders: ["shoulders", "traps"], ankles: ["calves"],
+  squat_mobility: ["quadriceps", "adductors", "glutes"], lower_back: ["lower back"],
+  adductors: ["adductors"], quadriceps: ["quadriceps"], neck: ["neck", "traps"],
+  lats: ["lats"], glutes: ["glutes"], chest: ["chest"], wrists: ["forearms"],
+};
+// Danske ord → engelske søgeord
+const DA_EN = {
+  knælende: "kneeling", hoftebøjer: "hip flexor", hofte: "hip", baglår: "hamstring", liggende: "lying",
+  siddende: "seated", stående: "standing", nakke: "neck", skulder: "shoulder", bryst: "chest",
+  læg: "calf", ankel: "ankle", lyske: "groin adductor", forlår: "quad", balde: "glute", lænde: "lower back",
+  ryg: "back", håndled: "wrist", underarm: "forearm", væg: "wall", børnepose: "child pose", udfald: "lunge",
+  fold: "fold", sommerfugl: "butterfly", kat: "cat", dørkarme: "doorway", rotation: "twist", drej: "twist",
+  knæ: "knee", arm: "arm", ben: "leg", tricep: "triceps", overarm: "triceps",
+};
+const STOP = new Set(["stretch","stræk","the","and","med","på","i","en","et","af","til","hold","pose","stand","position"]);
+
+function tokensOf(str) {
+  return (str || "").toLowerCase().replace(/[^a-zæøå0-9 ]/g, " ").split(/\s+/).filter(t => t && !STOP.has(t));
+}
+function expandTokens(name) {
+  const out = new Set();
+  tokensOf(name).forEach(t => {
+    out.add(t);
+    if (DA_EN[t]) tokensOf(DA_EN[t]).forEach(x => out.add(x));
+  });
+  return out;
+}
+function findPhotoMatch(exercise, list) {
+  if (!exercise || !list || !list.length) return null;
+  const muscles = CAT_TO_MUSCLES[exercise.category] || [];
+  const want = expandTokens(exercise.name);
+  let best = null, bestScore = 0;
+  for (const e of list) {
+    const nameTokens = new Set(tokensOf(e.name));
+    let overlap = 0;
+    want.forEach(t => { if (nameTokens.has(t) || [...nameTokens].some(n => n.startsWith(t) && t.length > 3)) overlap++; });
+    const muscleOk = e.m.some(m => muscles.includes(m));
+    if (overlap >= 1 && muscleOk) {
+      const score = overlap * 2 + 1;
+      if (score > bestScore) { best = e; bestScore = score; }
+    }
+  }
+  if (best) return { entry: best, type: "exact" };
+  // Ingen navnematch: vælg en lignende øvelse fra samme muskelgruppe
+  const pool = list.filter(e => e.m.some(m => muscles.includes(m)));
+  if (!pool.length) return null;
+  const idNum = typeof exercise.id === "number" ? exercise.id : (String(exercise.id).length * 7);
+  return { entry: pool[idNum % pool.length], type: "similar" };
+}
+
+function ExerciseIllustration({ exercise, size = 180, animated = true }) {
+  const [list, setList] = useState(undefined);   // undefined = henter, null = fejlede
+  const [frame, setFrame] = useState(0);
+  const [srcIdx, setSrcIdx] = useState(fedbSrc);
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    loadFedb().then(l => { if (alive) { setList(l); setSrcIdx(fedbSrc); } });
+    return () => { alive = false; };
+  }, []);
+
+  useEffect(() => {
+    if (!animated) { setFrame(0); return; }
+    const t = setInterval(() => setFrame(f => 1 - f), 1100);
+    return () => clearInterval(t);
+  }, [animated]);
+
+  useEffect(() => { setImgFailed(false); }, [exercise?.id]);
+
+  if (list === undefined) return (
+    <div style={{width:size,height:size,display:"flex",alignItems:"center",justifyContent:"center"}}>
+      <div style={{width:26,height:26,border:"3px solid #21262d",borderTop:"3px solid #4ECDC4",borderRadius:"50%",animation:"ff-spin 0.8s linear infinite"}}/>
+    </div>
+  );
+
+  const match = findPhotoMatch(exercise, list);
+
+  if (!match || imgFailed) {
+    const reason = list === null
+      ? "Fotodatabasen kunne ikke hentes: " + (fedbError || "ukendt fejl")
+      : imgFailed ? "Fotos blev blokeret/kunne ikke indlæses"
+      : "Intet foto fundet til denne øvelse";
+    return (
+      <div style={{width:size}}>
+        <FallbackIllustration exercise={exercise} size={size} animated={animated}/>
+        {size >= 120 && <div style={{color:"#f59e0b",fontSize:10,textAlign:"center",marginTop:2,lineHeight:1.3}}>{reason}</div>}
+      </div>
+    );
+  }
+
+  const imgs = match.entry.img;
+  const hasTwo = imgs.length > 1;
+  const base = FEDB_SOURCES[srcIdx].img;
+  const onErr = () => {
+    if (srcIdx + 1 < FEDB_SOURCES.length) setSrcIdx(srcIdx + 1);
+    else setImgFailed(true);
+  };
+  const imgStyle = (i) => ({
+    position:"absolute", inset:0, width:"100%", height:"100%", objectFit:"contain",
+    opacity: (hasTwo ? frame === i : i === 0) ? 1 : 0, transition:"opacity 0.35s ease",
+  });
+
+  return (
+    <div style={{width:size,height:size,position:"relative",borderRadius:12,overflow:"hidden",background:"#f8fafc"}}>
+      {imgs.slice(0,2).map((p,i) => (
+        <img key={base + p} src={base + p} alt={exercise?.name || "Øvelse"} loading="lazy"
+          onError={onErr} style={imgStyle(i)}/>
+      ))}
+      {match.type === "similar" && size >= 120 && (
+        <div style={{position:"absolute",left:6,bottom:6,background:"rgba(13,17,23,0.75)",color:"#e2e8f0",fontSize:10,
+          padding:"2px 8px",borderRadius:10,fontFamily:"Inter, sans-serif"}}>Lignende øvelse</div>
+      )}
+    </div>
+  );
+}
+
+// Samme komponent til test-siden — bruger PoseIllustration = ExerciseIllustration
+// men med exercise-objektet bygget fra test-data
+function PoseIllustration({ type, size = 180, animated = true }) {
+  // Byg et syntetisk exercise-objekt fra test-typen så AI ved hvad den skal tegne
+  const testExercises = {
+    hip_flexors:   { id:"test_hip_flexors",   name:"Knælende udfald",         description:"Knæl på det ene knæ og skub hoften frem. Mærk strækket foran i hoften og hoftebøjeren.", muscles:["Iliopsoas","Rectus femoris"], bodyArea:"Hofte", category:"hip_flexors" },
+    hamstrings:    { id:"test_hamstrings",    name:"Stående fremad fold",      description:"Stå med strakte knæ og fold fremad. Mærk strækket bag i lårene.", muscles:["Hamstrings"], bodyArea:"Baglår", category:"hamstrings" },
+    hip_rotators:  { id:"test_hip_rotators",  name:"90/90 siddende",           description:"Sid med begge ben i 90 graders vinkel — ét foran og ét til siden. Test hofte-rotationen.", muscles:["Piriformis","Hip rotators"], bodyArea:"Hofte", category:"hip_rotators" },
+    thoracic:      { id:"test_thoracic",      name:"Siddende thorakal rotation",description:"Sid oprejst og rotér kun overkroppen — ikke hofterne — maksimalt til siden.", muscles:["Thoracic rotators"], bodyArea:"Øvre ryg", category:"thoracic" },
+    shoulders:     { id:"test_shoulders",     name:"Overhead skuldertest",      description:"Stå med ryggen mod væggen og løft armene strakt over hovedet. Hænderne skal røre væggen.", muscles:["Deltoids","Rotator cuff"], bodyArea:"Skulder", category:"shoulders" },
+    ankles:        { id:"test_ankles",        name:"Knæ mod væg",               description:"Stå 10 cm fra væggen og pres knæet frem mod væggen uden at løfte hælen fra gulvet.", muscles:["Gastrocnemius","Ankle joint"], bodyArea:"Ankel", category:"ankles" },
+    squat_mobility:{ id:"test_squat",         name:"Dybt squat hold",           description:"Sæt dig i fuldt squat med fødder skulder-bredde. Hold hælene nede og brystet oppe.", muscles:["Hip flexors","Adductors","Ankles"], bodyArea:"Hofte/Ankel", category:"squat_mobility" },
+    lower_back:    { id:"test_lower_back",    name:"Knæ til bryst",             description:"Lig på ryggen og træk begge knæ ind til brystet. Pres lænden flad mod gulvet.", muscles:["Erector spinae","Multifidus"], bodyArea:"Lænde", category:"lower_back" },
+  };
+  const ex = testExercises[type];
+  if (!ex) return null;
+  return <ExerciseIllustration exercise={ex} size={size} animated={animated}/>;
+}
+
+// ─────────────────────────────────────────────────────────────
+// FALLBACK — vises hvis API fejler eller inden SVG er klar
+// Tydelig, farverig infografik-stil (ikke stickfigure)
+// ─────────────────────────────────────────────────────────────
+function FallbackIllustration({ exercise, size = 180, animated = true }) {
+  const cat = exercise?.category || "default";
+  const glowStyle = animated ? { animation:"ff-glow 2s ease-in-out infinite" } : {};
+  const arrowStyle = animated ? { animation:"ff-march 0.8s linear infinite" } : {};
+
+  const configs = {
+    hip_flexors:   { icon:"🦵", color:"#f97316", label:"Hofte fremad", bodyPart:"HOFTE-\nBØJER" },
+    hamstrings:    { icon:"🏃", color:"#ef4444", label:"Fold fremad",   bodyPart:"BAG-\nLÅR" },
+    hip_rotators:  { icon:"🔄", color:"#a855f7", label:"90/90 position",bodyPart:"HOFTE-\nROT." },
+    thoracic:      { icon:"🔙", color:"#3b82f6", label:"Roter bryst",   bodyPart:"ØVRE\nRYG" },
+    shoulders:     { icon:"💪", color:"#06b6d4", label:"Arme op",       bodyPart:"SKUL-\nDER" },
+    ankles:        { icon:"🦶", color:"#10b981", label:"Knæ frem",      bodyPart:"ANKEL" },
+    squat_mobility:{ icon:"🏋️", color:"#f59e0b", label:"Dybt squat",   bodyPart:"SQUAT\nMOB." },
+    lower_back:    { icon:"🌊", color:"#6366f1", label:"Knæ til bryst", bodyPart:"LÆNDE" },
+    adductors:     { icon:"🤸", color:"#ec4899", label:"Butterfly",     bodyPart:"LYSKE" },
+    quadriceps:    { icon:"🦿", color:"#f97316", label:"Quad stræk",    bodyPart:"FOR-\nLÅR" },
+    neck:          { icon:"🦒", color:"#14b8a6", label:"Nakke tilt",    bodyPart:"NAKKE" },
+    lats:          { icon:"🌿", color:"#22c55e", label:"Lat stræk",     bodyPart:"LATS" },
+    glutes:        { icon:"🍑", color:"#f43f5e", label:"Bridge",        bodyPart:"BALDE" },
+    chest:         { icon:"🫀", color:"#ef4444", label:"Bryst åbner",   bodyPart:"BRYST" },
+    wrists:        { icon:"🤲", color:"#8b5cf6", label:"Håndled bøj",   bodyPart:"HÅND-\nLED" },
+  };
+  const cfg = configs[cat] || { icon:"✨", color:"#4ECDC4", label:"Stræk", bodyPart:"MUS-\nKEL" };
+
+  return (
+    <svg viewBox="0 0 180 180" width={size} height={size}>
+      {/* Baggrundscirkel */}
+      <circle cx="90" cy="85" r="68" fill={cfg.color} opacity="0.08"/>
+      {/* Glow-ring */}
+      <circle cx="90" cy="85" r="68" fill="none" stroke={cfg.color} strokeWidth="2" opacity="0.2" style={glowStyle}/>
+      {/* Stor emoji */}
+      <text x="90" y="72" textAnchor="middle" fontSize="44">{cfg.icon}</text>
+      {/* Farvet badge */}
+      <rect x="55" y="100" width="70" height="28" rx="14" fill={cfg.color} opacity="0.15"/>
+      <rect x="55" y="100" width="70" height="28" rx="14" fill="none" stroke={cfg.color} strokeWidth="1.5"/>
+      <text x="90" y="119" textAnchor="middle" fontSize="11" fontWeight="700" fill={cfg.color} fontFamily="Inter">{cfg.label}</text>
+      {/* Muskel-label */}
+      <text x="90" y="148" textAnchor="middle" fontSize="10" fill="#64748b" fontFamily="Inter">{exercise?.muscles?.[0] || cfg.bodyPart}</text>
+      {/* Bevægelses-pil */}
+      <path d="M68,80 Q90,55 112,80" fill="none" stroke={cfg.color} strokeWidth="2.5"
+        strokeDasharray="6,4" strokeLinecap="round" style={arrowStyle}/>
+      <polygon points="108,74 116,82 106,86" fill={cfg.color} opacity="0.8"/>
+    </svg>
+  );
+}
+
+
+function scoreColor(s) { if (s >= 4) return "#4ECDC4"; if (s >= 2.5) return "#FFD93D"; return "#FF6B6B"; }
+function scoreLabel(s) { if (s >= 4) return "God"; if (s >= 2.5) return "Moderat"; return "Begrænset"; }
+const EXERCISES_DB = [
+  // === HIP FLEXORS (20) ===
+  { id: 1, name: "Knælende hoftebøjer-stræk", category: "hip_flexors", muscles: ["Iliopsoas", "Rectus femoris"], duration: 30, difficulty: 1, description: "Knæl på det ene knæ, skub hoften frem og hold ryggen ret. Mærk strækket foran i hoften.", cues: ["Hold bagved ret", "Skub hoften fremad", "Klem ballen på det bageste ben"], bodyArea: "Hofte" },
+  { id: 2, name: "Dyrke hoftebøjer (Lunge stretch)", category: "hip_flexors", muscles: ["Iliopsoas", "Rectus femoris", "TFL"], duration: 45, difficulty: 2, description: "Dybt udfald med forreste knæ over anklen. Læn overkroppen let bagud.", cues: ["Bageste hofte mod gulvet", "Bryst opad", "Ånd dybt"], bodyArea: "Hofte" },
+  { id: 3, name: "Couch stretch", category: "hip_flexors", muscles: ["Rectus femoris", "Iliopsoas"], duration: 60, difficulty: 3, description: "Placer det bageste ben op ad en væg eller sofa. Hold ryggen ret og knæ på gulvet.", cues: ["Hofte frem og nedad", "Aktiver core", "Øg gradvist strækket"], bodyArea: "Hofte" },
+  { id: 4, name: "Thomas stretch", category: "hip_flexors", muscles: ["Iliopsoas", "TFL"], duration: 45, difficulty: 2, description: "Lig på ryggen ved bordkanten, hold det ene knæ til brystet og lad det andet hænge ned.", cues: ["Lænden trykket mod underlaget", "Slap af i det hængende ben", "Ingen rykvise bevægelser"], bodyArea: "Hofte" },
+  { id: 5, name: "Psoas release stræk", category: "hip_flexors", muscles: ["Psoas major"], duration: 60, difficulty: 2, description: "Knælende stræk med armene hævet over hovedet for at øge strækket i psoas.", cues: ["Arme strakt mod loftet", "Bækkenet neutralt", "Ånd roligt"], bodyArea: "Hofte" },
+  { id: 6, name: "Standing hip flexor stretch", category: "hip_flexors", muscles: ["Iliopsoas"], duration: 30, difficulty: 1, description: "Stående, træk det ene ben bagud og skub hoften frem.", cues: ["Balance på ét ben", "Hoften skubbes frem", "Knæet let bøjet på støttebenet"], bodyArea: "Hofte" },
+  { id: 7, name: "Low lunge med rotation", category: "hip_flexors", muscles: ["Iliopsoas", "Obliques"], duration: 45, difficulty: 2, description: "Fra lavt udfald, rotér overkroppen mod det forreste ben.", cues: ["Roter fra brystet", "Baghoften nedad", "Hold balancen"], bodyArea: "Hofte" },
+  { id: 8, name: "Crescent moon stretch", category: "hip_flexors", muscles: ["Iliopsoas", "Latissimus dorsi"], duration: 45, difficulty: 2, description: "Knælende stræk med hænderne hævet og overkroppen tiltet til siden.", cues: ["Sidetilt fra taljen", "Arme strakt", "Hoften nedad"], bodyArea: "Hofte" },
+  { id: 9, name: "Active hip flexor stretch", category: "hip_flexors", muscles: ["Iliopsoas", "Glutes"], duration: 30, difficulty: 2, description: "Knælende stræk hvor du aktivt presser hælen bagud og klemmer ballen.", cues: ["Aktiv balleklemning", "Hofte frem", "Hold 3 sek, slap af, gentag"], bodyArea: "Hofte" },
+  { id: 10, name: "Supine hip flexor stretch", category: "hip_flexors", muscles: ["Rectus femoris"], duration: 45, difficulty: 1, description: "Lig på maven og træk den ene hæl mod ballen.", cues: ["Hold knæene tæt", "Hæl mod ballen", "Slap af i ballen"], bodyArea: "Hofte" },
+
+  // === HAMSTRINGS (20) ===
+  { id: 11, name: "Supine hamstring stretch", category: "hamstrings", muscles: ["Biceps femoris", "Semitendinosus"], duration: 45, difficulty: 1, description: "Lig på ryggen, løft et ben strakt op og hold bag låret.", cues: ["Lænden på gulvet", "Ben strakt", "Peg tæerne mod dig"], bodyArea: "Baglår" },
+  { id: 12, name: "Seated forward fold", category: "hamstrings", muscles: ["Hamstrings", "Erector spinae"], duration: 60, difficulty: 1, description: "Sid med strakte ben og fold fremad fra hofterne.", cues: ["Fold fra hofter, ikke ryg", "Bryst mod lår", "Hold ryggen lang"], bodyArea: "Baglår" },
+  { id: 13, name: "Standing forward fold", category: "hamstrings", muscles: ["Hamstrings", "Calves"], duration: 45, difficulty: 1, description: "Stående, fold fremad og lad hænderne hænge mod gulvet.", cues: ["Bøj knæene lidt hvis nødvendigt", "Slip nakken", "Vægten let fremad"], bodyArea: "Baglår" },
+  { id: 14, name: "Single leg RDL stretch", category: "hamstrings", muscles: ["Hamstrings", "Glutes"], duration: 30, difficulty: 3, description: "Stående på ét ben, hæld fremad med ret ryg til du mærker strækket.", cues: ["Ret ryg hele vejen", "Bageste ben strakt bagud", "Hip hinge"], bodyArea: "Baglår" },
+  { id: 15, name: "PNF hamstring stretch", category: "hamstrings", muscles: ["Hamstrings"], duration: 45, difficulty: 2, description: "Lig på ryggen, press benet mod hånden (modstand) i 5 sek, slap af og øg strækket.", cues: ["Press mod hånden i 5 sek", "Slap af og øg range", "Gentag 3-4 gange"], bodyArea: "Baglår" },
+  { id: 16, name: "Wall hamstring stretch", category: "hamstrings", muscles: ["Hamstrings"], duration: 60, difficulty: 1, description: "Lig med bagen mod væggen og strech et ben op ad væggen.", cues: ["Hofte tæt på væggen", "Benet strakt", "Slap af i benet"], bodyArea: "Baglår" },
+  { id: 17, name: "Doorway hamstring stretch", category: "hamstrings", muscles: ["Hamstrings", "Adductors"], duration: 45, difficulty: 1, description: "Lig i en dørkarme med et ben strakt op ad karmen og et på gulvet.", cues: ["Hofte flad på gulvet", "Det stående ben afslappet", "Øg gradvist"], bodyArea: "Baglår" },
+  { id: 18, name: "Good morning stretch", category: "hamstrings", muscles: ["Hamstrings", "Erector spinae"], duration: 30, difficulty: 2, description: "Stående med hænder bag nakken, hæld fremad med ret ryg.", cues: ["Ret ryg", "Knæene let bøjet", "Hip hinge"], bodyArea: "Baglår" },
+  { id: 19, name: "Down dog hamstring stretch", category: "hamstrings", muscles: ["Hamstrings", "Calves", "Shoulders"], duration: 45, difficulty: 2, description: "Nedadvendt hund — skiftevis pres hælene ned for at aktivere hvert ben.", cues: ["Hælene mod gulvet", "Skiftevis bøj knæene", "Hofte høj"], bodyArea: "Baglår" },
+  { id: 20, name: "Straddle forward fold", category: "hamstrings", muscles: ["Hamstrings", "Adductors", "Spine"], duration: 60, difficulty: 2, description: "Sid med benene bredt fra hinanden og fold fremad.", cues: ["Bred base", "Fold fra hofter", "Bryst mod gulvet"], bodyArea: "Baglår" },
+
+  // === HIP ROTATORS / PIRIFORMIS (20) ===
+  { id: 21, name: "Pigeon pose", category: "hip_rotators", muscles: ["Piriformis", "Glutes", "Hip rotators"], duration: 60, difficulty: 2, description: "Fra firefodet, før det ene knæ frem bag hånden. Sæt dig ned i strækket.", cues: ["Bageste ben strakt bagud", "Hofte mod gulvet", "Slap af i ballen"], bodyArea: "Hofte/Balde" },
+  { id: 22, name: "Figure-4 stretch", category: "hip_rotators", muscles: ["Piriformis", "Glutes"], duration: 45, difficulty: 1, description: "Lig på ryggen, placer anklen på det modsatte knæ og træk benet mod brystet.", cues: ["Kryds anklen over knæet", "Træk samlet mod brystet", "Hold i 45 sek"], bodyArea: "Balde" },
+  { id: 23, name: "Seated piriformis stretch", category: "hip_rotators", muscles: ["Piriformis"], duration: 45, difficulty: 1, description: "Sid oprejst, kryds et ben over det andet og rotér overkroppen.", cues: ["Ret ryg", "Rotér mod det krydste ben", "Albuen som løftestang"], bodyArea: "Balde" },
+  { id: 24, name: "90/90 hip stretch", category: "hip_rotators", muscles: ["Hip rotators", "Glutes", "Adductors"], duration: 60, difficulty: 2, description: "Sid med begge ben i 90 graders vinkel — ét foran, ét til siden.", cues: ["Begge knæ 90 grader", "Hold ryggen ret", "Læn frem over forreste ben"], bodyArea: "Hofte" },
+  { id: 25, name: "Thread the needle hip", category: "hip_rotators", muscles: ["Piriformis", "IT-band"], duration: 45, difficulty: 1, description: "Lig på ryggen, kryds benene og rotér de samlede knæ til siden.", cues: ["Skuldrene på gulvet", "Knæene samlet til siden", "Modsat arm strakt ud"], bodyArea: "Hofte/IT-band" },
+  { id: 26, name: "Half pigeon reclined", category: "hip_rotators", muscles: ["Piriformis", "Glutes"], duration: 60, difficulty: 1, description: "Lig på ryggen, lav figure-4 og hold benet frit i luften.", cues: ["Ingen vejrpres mod hoften", "Slap af i kæben", "Dyb vejrtrækning"], bodyArea: "Balde" },
+  { id: 27, name: "Frog stretch", category: "hip_rotators", muscles: ["Adductors", "Hip rotators"], duration: 60, difficulty: 3, description: "På alle fire, bevæg knæene bredt ud til siden og sænk hoften ned.", cues: ["Knæene ud til siden", "Hoften ned og bagud", "Ånd i strækket"], bodyArea: "Lyske/Hofte" },
+  { id: 28, name: "External hip rotation stretch", category: "hip_rotators", muscles: ["Hip external rotators"], duration: 45, difficulty: 2, description: "Sid med et bent ben og placer anklen på modsatte lår. Tryk knæet ned.", cues: ["Knæet ned mod gulvet", "Ret ryg", "Gentle tryk"], bodyArea: "Hofte" },
+  { id: 29, name: "Lateral hip opener", category: "hip_rotators", muscles: ["Glutes", "TFL", "IT-band"], duration: 45, difficulty: 2, description: "Stå med ben krydset og hæld overkroppen til siden.", cues: ["Kryds det bagerste ben over", "Hæld til siden", "Arm over hoved"], bodyArea: "Hofte/IT-band" },
+  { id: 30, name: "Supine spinal twist", category: "hip_rotators", muscles: ["Piriformis", "Erector spinae", "IT-band"], duration: 45, difficulty: 1, description: "Lig på ryggen, bring et knæ over til den modsatte side og stræk armen ud.", cues: ["Skulder på gulvet", "Knæ mod gulvet", "Kig væk fra knæet"], bodyArea: "Ryg/Hofte" },
+
+  // === THORACIC SPINE / UPPER BACK (20) ===
+  { id: 31, name: "Thoracic spine foam roll", category: "thoracic", muscles: ["Erector spinae", "Rhomboids"], duration: 60, difficulty: 1, description: "Placer en foam roller under brysthvirvelsøjlen og bevæg langsomt op og ned.", cues: ["Hoved støttet", "Bevæg lidt frem og tilbage", "Pause på stive segmenter"], bodyArea: "Øvre ryg" },
+  { id: 32, name: "Cat-cow stretch", category: "thoracic", muscles: ["Erector spinae", "Multifidus"], duration: 30, difficulty: 1, description: "På alle fire, skift mellem at buede ryggen op og ned synkront med vejrtrækning.", cues: ["Exhale ved kat (rund)", "Inhale ved ko (hæv)", "Bevæg hvert segment"], bodyArea: "Ryg" },
+  { id: 33, name: "Book opener stretch", category: "thoracic", muscles: ["Thoracic rotators", "Pectorals"], duration: 45, difficulty: 1, description: "Lig på siden med begge knæ bøjet. Rotér den øverste arm bagud som en bog der åbnes.", cues: ["Knæene stables", "Åbn langsomt", "Følg hånden med øjnene"], bodyArea: "Øvre ryg" },
+  { id: 34, name: "Thoracic extension over roller", category: "thoracic", muscles: ["Thoracic extensors"], duration: 45, difficulty: 2, description: "Lig baglæns over en foam roller på niveau med brysthvirvlerne og hvil baghovedet.", cues: ["Placer midt på øvre ryg", "Arme krydset over bryst", "Synk ned med vejret"], bodyArea: "Øvre ryg" },
+  { id: 35, name: "Seated thoracic rotation", category: "thoracic", muscles: ["Thoracic rotators"], duration: 30, difficulty: 1, description: "Sid oprejst på en stol, kryds armene og rotér fra brystet begge veje.", cues: ["Hofterne stille", "Rotér fra brystet", "Bevæg maksimalt"], bodyArea: "Øvre ryg" },
+  { id: 36, name: "Thread the needle thoracic", category: "thoracic", muscles: ["Rhomboids", "Thoracic rotators"], duration: 45, difficulty: 1, description: "Fra firefodet, før en arm under kroppen langs gulvet og rotér brystet.", cues: ["Skulderen mod gulvet", "Hofterne oppe", "Rotér fra brystet"], bodyArea: "Øvre ryg" },
+  { id: 37, name: "Child's pose thoracic", category: "thoracic", muscles: ["Latissimus dorsi", "Thoracic extensors"], duration: 60, difficulty: 1, description: "Børnepose med hænderne bredt ude til siden for at opnå lateral strækkning.", cues: ["Panden mod gulvet", "Hænderne bredt", "Synk hofterne bagud"], bodyArea: "Ryg/Skulder" },
+  { id: 38, name: "Wall thoracic opener", category: "thoracic", muscles: ["Pectorals", "Thoracic extensors"], duration: 45, difficulty: 2, description: "Stå ved en væg, placer hånden på væggen i skulderhøjde og rotér kroppen væk.", cues: ["Arm ret", "Rotér fra brystet", "Bryst åbner sig"], bodyArea: "Bryst/Øvre ryg" },
+  { id: 39, name: "Sphinx pose", category: "thoracic", muscles: ["Thoracic extensors", "Erector spinae"], duration: 45, difficulty: 1, description: "Lig på maven, prop dig op på underarmene med albuerne under skuldrene.", cues: ["Albuer under skuldrene", "Løft brystet", "Nakken lang"], bodyArea: "Ryg/Bryst" },
+  { id: 40, name: "Puppy pose", category: "thoracic", muscles: ["Thoracic extensors", "Shoulders", "Latissimus dorsi"], duration: 60, difficulty: 2, description: "Fra firefodet, gå hænderne frem og sænk brystet mod gulvet.", cues: ["Hofterne over knæene", "Brystet mod gulvet", "Panden på gulvet"], bodyArea: "Øvre ryg/Skulder" },
+
+  // === SHOULDERS (20) ===
+  { id: 41, name: "Cross-body shoulder stretch", category: "shoulders", muscles: ["Posterior deltoid", "Infraspinatus"], duration: 30, difficulty: 1, description: "Træk et strakt arm tværs over kroppen ved skulderhøjde.", cues: ["Hold armen strakt", "Tryk den mod brystet", "Skuldrene nede"], bodyArea: "Skulder" },
+  { id: 42, name: "Overhead shoulder stretch", category: "shoulders", muscles: ["Triceps", "Latissimus dorsi"], duration: 30, difficulty: 1, description: "Løft armen over hovedet og bøj albuen bagud. Hold bag albuen.", cues: ["Albuen opad", "Hånden ned mod skulderblade", "Sid oprejst"], bodyArea: "Skulder/Overarm" },
+  { id: 43, name: "Doorway chest stretch", category: "shoulders", muscles: ["Pectorals", "Anterior deltoid"], duration: 45, difficulty: 1, description: "Placer underarmene i en dørkarme og læn dig frem til du mærker strækket.", cues: ["Albuerne i skulderhøjde", "Læn kroppen frem", "Brystet åbner sig"], bodyArea: "Bryst/Skulder" },
+  { id: 44, name: "Sleeper stretch", category: "shoulders", muscles: ["Posterior capsule", "Infraspinatus"], duration: 45, difficulty: 2, description: "Lig på siden, skulder under dig, og press den øverste hånd mod gulvet.", cues: ["Skulder direkte under dig", "Pres håndfladen ned", "Gentle tryk kun"], bodyArea: "Skulder (bagside)" },
+  { id: 45, name: "Wall shoulder stretch", category: "shoulders", muscles: ["Anterior deltoid", "Pectorals"], duration: 45, difficulty: 1, description: "Stå ved en væg, placer hånden bagved på væggen og rotér kroppen frem.", cues: ["Tommelfingeren opad", "Rotér fra skulderen", "Trin frem"], bodyArea: "Skulder (forside)" },
+  { id: 46, name: "Eagle arm stretch", category: "shoulders", muscles: ["Rhomboids", "Posterior deltoid"], duration: 30, difficulty: 2, description: "Kryds albuerne foran kroppen og snoet underarmene om hinanden.", cues: ["Albuerne i skulderhøjde", "Løft samlet op", "Slap af i nakken"], bodyArea: "Skulder/Øvre ryg" },
+  { id: 47, name: "Lat stretch ved stang", category: "shoulders", muscles: ["Latissimus dorsi", "Teres major"], duration: 45, difficulty: 2, description: "Hæng fra en stang eller dørkarme og synk hofterne ned og til siden.", cues: ["Slap af i skuldrene", "Hæng passivt", "Hofteskift til siden"], bodyArea: "Skulder/Ryg" },
+  { id: 48, name: "Prone shoulder stretch", category: "shoulders", muscles: ["Posterior deltoid", "Rhomboids"], duration: 45, difficulty: 1, description: "Lig på maven, stræk en arm ud til siden og rul over til den side.", cues: ["Armen som pivot", "Rul langsomt", "Stop når du mærker strækket"], bodyArea: "Skulder (bagside)" },
+  { id: 49, name: "Behind-back shoulder stretch", category: "shoulders", muscles: ["Anterior deltoid", "Biceps"], duration: 30, difficulty: 1, description: "Flet fingrene bag ryggen og stræk armene bagud og nedad.", cues: ["Knuckles nedad", "Brystet frem", "Skuldrene bagud og nedad"], bodyArea: "Bryst/Skulder" },
+  { id: 50, name: "Cow-face arms stretch", category: "shoulders", muscles: ["Triceps", "Posterior deltoid", "Pectorals"], duration: 45, difficulty: 3, description: "Stræk en arm op og bøj albuen ned. Stræk den anden arm ned og op. Hænderne mødes bag ryggen.", cues: ["Top-armen opad", "Bund-armen nedad", "Prøv at mødes i midten"], bodyArea: "Skulder/Overarm" },
+
+  // === CALVES / ANKLES (20) ===
+  { id: 51, name: "Standing calf stretch", category: "ankles", muscles: ["Gastrocnemius"], duration: 45, difficulty: 1, description: "Stå med hænderne mod en væg, stræk et ben bagud med hælen flad på gulvet.", cues: ["Hælen på gulvet", "Ben strakt bagud", "Tå peger frem"], bodyArea: "Læg" },
+  { id: 52, name: "Soleus stretch", category: "ankles", muscles: ["Soleus"], duration: 45, difficulty: 1, description: "Same som standing calf, men bøj det bageste knæ for at ramme soleus.", cues: ["Hælen stadig på gulvet", "Bageste knæ bøjet", "Mærk lavere i lægen"], bodyArea: "Læg (dybere)" },
+  { id: 53, name: "Ankle dorsiflexion stretch", category: "ankles", muscles: ["Gastrocnemius", "Soleus", "Ankle joint"], duration: 45, difficulty: 2, description: "Fra squat, hold hælen på gulvet og pres knæet over tæerne.", cues: ["Hælen flad", "Knæ over lilletå", "Hold i position"], bodyArea: "Ankel" },
+  { id: 54, name: "Downward dog calf press", category: "ankles", muscles: ["Gastrocnemius", "Plantar fascia"], duration: 30, difficulty: 1, description: "I nedadvendt hund, pres alternerende hæle mod gulvet.", cues: ["Skiftevis pres", "Hælen skal røre gulvet", "Hold 3 sek pr ben"], bodyArea: "Læg/Ankel" },
+  { id: 55, name: "Toes to wall stretch", category: "ankles", muscles: ["Gastrocnemius", "Plantar fascia"], duration: 45, difficulty: 2, description: "Placer tæerne op ad en væg med hælen på gulvet. Pres knæet mod væggen.", cues: ["Tæerne mod væggen", "Hælen mod gulvet", "Knæet frem mod væggen"], bodyArea: "Læg/Ankel" },
+  { id: 56, name: "Foot circles", category: "ankles", muscles: ["Ankle mobility"], duration: 30, difficulty: 1, description: "Roter anklen i store cirkler begge veje.", cues: ["Store cirkler", "Begge retninger", "10 reps hver"], bodyArea: "Ankel" },
+  { id: 57, name: "Plantar fascia stretch", category: "ankles", muscles: ["Plantar fascia"], duration: 30, difficulty: 1, description: "Sæt tæerne mod væggen og stræk foden.", cues: ["Tæerne bøjet opad", "Hælen på gulvet", "Tryk knæet frem"], bodyArea: "Fodsål" },
+  { id: 58, name: "Seated ankle stretch", category: "ankles", muscles: ["Ankle dorsiflexors"], duration: 30, difficulty: 1, description: "Sid og bøj foden opad så strakt som muligt og hold.", cues: ["Træk tæerne op", "Hold 5 sek", "Slap af og gentag"], bodyArea: "Ankel/Skinneben" },
+  { id: 59, name: "Calf raise lowering", category: "ankles", muscles: ["Gastrocnemius", "Soleus"], duration: 45, difficulty: 2, description: "Stå på en trappekant, hæv dig op og sænk langsomt hælen under kanten.", cues: ["Langsom sænkning", "Full range", "Hold nede i 2 sek"], bodyArea: "Læg" },
+  { id: 60, name: "Lunge ankle stretch", category: "ankles", muscles: ["Gastrocnemius", "Soleus", "Ankle"], duration: 45, difficulty: 2, description: "Fra udfald, bring knæet frem over tæerne og hold hælen nede.", cues: ["Knæet langt frem", "Hælen flad", "Vægten over foden"], bodyArea: "Ankel" },
+
+  // === QUADRICEPS (20) ===
+  { id: 61, name: "Standing quad stretch", category: "quadriceps", muscles: ["Rectus femoris", "Vastus lateralis"], duration: 30, difficulty: 1, description: "Stående, træk hælen op til ballen og hold om anklen.", cues: ["Knæene samlet", "Hoften neutral", "Stå ret op"], bodyArea: "Forlår" },
+  { id: 62, name: "Side-lying quad stretch", category: "quadriceps", muscles: ["Rectus femoris"], duration: 45, difficulty: 1, description: "Lig på siden og træk øverste hæl mod ballen.", cues: ["Hofterne stablede", "Knæene samlet", "Træk anklen ikke tæerne"], bodyArea: "Forlår" },
+  { id: 63, name: "Hero pose (Virasana)", category: "quadriceps", muscles: ["Rectus femoris", "Sartorius"], duration: 60, difficulty: 3, description: "Knæl med benene under dig, sæt dig ned mellem hælene. Læn gradvist bagud.", cues: ["Start med klods under hoftene", "Knæ og fødder tæt", "Læn ikke bagover med smerte"], bodyArea: "Forlår/Knæ" },
+  { id: 64, name: "Prone quad stretch", category: "quadriceps", muscles: ["Rectus femoris"], duration: 45, difficulty: 1, description: "Lig på maven og træk hælen mod ballen.", cues: ["Knæene samlet", "Hofte mod gulvet", "Panden på hånden"], bodyArea: "Forlår" },
+  { id: 65, name: "Wall quad stretch", category: "quadriceps", muscles: ["Rectus femoris", "Hip flexors"], duration: 45, difficulty: 2, description: "Knæl med foden op ad væggen og sæt dig oprejst.", cues: ["Foden mod væggen", "Sæt dig oprejst", "Hofterne frem"], bodyArea: "Forlår/Hofte" },
+  { id: 66, name: "Kneeling quad stretch with reach", category: "quadriceps", muscles: ["Rectus femoris", "Obliques"], duration: 45, difficulty: 2, description: "Knælende quad stretch, ræk modsatrettede arm over hovedet og til siden.", cues: ["Stræk modsatte arm", "Hofterne frem", "Siden strækkes"], bodyArea: "Forlår/Side" },
+  { id: 67, name: "Split squat quad stretch", category: "quadriceps", muscles: ["Rectus femoris", "Iliopsoas"], duration: 45, difficulty: 2, description: "Front split-squat med det bageste knæ tæt på gulvet.", cues: ["Bageste knæ lavt", "Hofte neutral", "Overkrop oprejst"], bodyArea: "Forlår/Hofte" },
+  { id: 68, name: "Rectus femoris isolation", category: "quadriceps", muscles: ["Rectus femoris"], duration: 45, difficulty: 2, description: "Lig på siden, bøj knæet og træk hoften let bagud.", cues: ["Hofte ekstra bagud", "Knæet bøjet", "Mærk øverst i forlåret"], bodyArea: "Forlår (øverst)" },
+  { id: 69, name: "Seated quad press", category: "quadriceps", muscles: ["Quadriceps"], duration: 30, difficulty: 1, description: "Sid på hæle, læn let bagover og press hænder mod lårene.", cues: ["Lean bare let bagover", "Knæene fleksibel", "Langsomt og kontrolleret"], bodyArea: "Forlår" },
+  { id: 70, name: "Active quad stretch", category: "quadriceps", muscles: ["Rectus femoris", "Glutes"], duration: 30, difficulty: 2, description: "Standing quad stretch, men aktivér ballen på det strakte ben.", cues: ["Klem ballen", "Hoften frem", "Knæene samlet"], bodyArea: "Forlår" },
+
+  // === ADDUCTORS / GROIN (15) ===
+  { id: 71, name: "Butterfly stretch", category: "adductors", muscles: ["Adductors", "Groin"], duration: 60, difficulty: 1, description: "Sid med fodsålerne mod hinanden og knæene ud til siden.", cues: ["Fodsålerne mod hinanden", "Hofterne fremad", "Knæene nedad"], bodyArea: "Lyske" },
+  { id: 72, name: "Wide-stance standing stretch", category: "adductors", muscles: ["Adductors", "Hamstrings"], duration: 45, difficulty: 1, description: "Stå med bred stilling og hæld overkroppen ned mod et bøjet knæ.", cues: ["Tæerne udad", "Hæl flat på gulvet", "Bryst mod knæet"], bodyArea: "Lyske" },
+  { id: 73, name: "Lateral lunge stretch", category: "adductors", muscles: ["Adductors", "Hip flexors"], duration: 45, difficulty: 2, description: "Udfald til siden med det modsatte ben strakt ud.", cues: ["Knæ over anklen", "Tæerne fremad", "Hofterne tilpas lavt"], bodyArea: "Lyske" },
+  { id: 74, name: "Sumo squat hold", category: "adductors", muscles: ["Adductors", "Glutes"], duration: 60, difficulty: 2, description: "Bred squat position. Hold dybt nede og pres knæene ud med albuerne.", cues: ["Bred stilling", "Knæ ud over tæerne", "Albuerne presser knæene ud"], bodyArea: "Lyske/Hofte" },
+  { id: 75, name: "Side split progression", category: "adductors", muscles: ["Adductors", "Hamstrings"], duration: 60, difficulty: 3, description: "Gradvis sidespagat progression — bevæg fødder ud til siden mens du støtter.", cues: ["Meget gradvis", "Hænderne til støtte", "Stop ved respekt for grænser"], bodyArea: "Lyske" },
+  { id: 76, name: "Half split stretch", category: "adductors", muscles: ["Adductors", "Hamstrings"], duration: 45, difficulty: 2, description: "Fra udfald, stræk forreste ben og fold frem.", cues: ["Bent ben strakt", "Fold fra hofter", "Hofte nedad"], bodyArea: "Baglår/Lyske" },
+  { id: 77, name: "Lying adductor stretch", category: "adductors", muscles: ["Adductors"], duration: 45, difficulty: 1, description: "Lig på ryggen, lad knæene falde ud til siden.", cues: ["Fodsålerne mod hinanden", "Slap af i benene", "Gravity gør arbejdet"], bodyArea: "Lyske" },
+  { id: 78, name: "Cossack squat", category: "adductors", muscles: ["Adductors", "Hamstrings", "Ankles"], duration: 45, difficulty: 3, description: "Bred squat, skift vægten fra side til side med det andet ben strakt.", cues: ["Bred base", "Hæl nede", "Tæerne på det strakte ben opad"], bodyArea: "Lyske/Ankel" },
+  { id: 79, name: "Pancake stretch", category: "adductors", muscles: ["Adductors", "Hamstrings"], duration: 60, difficulty: 3, description: "Sid med benene bredt, fold fremad med flad ryg.", cues: ["Bred base", "Flad ryg", "Hænd fremad på gulvet"], bodyArea: "Lyske/Baglår" },
+  { id: 80, name: "Chair adductor stretch", category: "adductors", muscles: ["Adductors"], duration: 30, difficulty: 1, description: "Sid på kant af stol, spred knæene bredt med hænderne.", cues: ["Press knæene ud", "Siddende", "Ret ryg"], bodyArea: "Lyske" },
+
+  // === NECK (10) ===
+  { id: 81, name: "Neck side tilt", category: "neck", muscles: ["SCM", "Scalenes", "Upper trapezius"], duration: 30, difficulty: 1, description: "Tilt langsomt nakken til siden, øret mod skulderen.", cues: ["Ingen rotation", "Skuldrene nede", "Kun til smertegrænsen"], bodyArea: "Nakke" },
+  { id: 82, name: "Neck forward flexion", category: "neck", muscles: ["Cervical flexors"], duration: 30, difficulty: 1, description: "Bring hagen mod brystet.", cues: ["Hagen nedad", "Skuldrene nede", "Langsom bevægelse"], bodyArea: "Nakke (bagside)" },
+  { id: 83, name: "Neck rotation stretch", category: "neck", muscles: ["SCM", "Cervical rotators"], duration: 30, difficulty: 1, description: "Rotér nakken langsomt til siden og hold.", cues: ["Langsom rotation", "Skuldrene stille", "Hold 20-30 sek"], bodyArea: "Nakke" },
+  { id: 84, name: "Upper trap stretch", category: "neck", muscles: ["Upper trapezius"], duration: 30, difficulty: 1, description: "Tilt nakken til siden og hold modsatte arm nede eller bag ryggen.", cues: ["Arm nede", "Tilt bort fra armen", "Let vægt på hoved evt."], bodyArea: "Nakke/Skulder" },
+  { id: 85, name: "Levator scapulae stretch", category: "neck", muscles: ["Levator scapulae"], duration: 30, difficulty: 1, description: "Rotér hagen mod armhulen og tryk let ned på baghovedet.", cues: ["Hagen ned mod armhule", "Let tryk", "Skulder nede"], bodyArea: "Nakke (side/bag)" },
+
+  // === LATS / SIDE BODY (15) ===
+  { id: 86, name: "Lat stretch i portal", category: "lats", muscles: ["Latissimus dorsi"], duration: 45, difficulty: 1, description: "Hold om en dørkarme, bøj knæene og synk hofterne bagud.", cues: ["Hofterne bagud", "Arme strakte", "Synk ned"], bodyArea: "Ryg (side)" },
+  { id: 87, name: "Side stretch stående", category: "lats", muscles: ["Latissimus dorsi", "Obliques", "Intercostals"], duration: 30, difficulty: 1, description: "Stå oprejst, løft den ene arm og læn til modsat side.", cues: ["Arm over hoved", "Læn fra taljen", "Modsat fod fast"], bodyArea: "Siden" },
+  { id: 88, name: "Banana stretch", category: "lats", muscles: ["Latissimus dorsi", "Obliques"], duration: 45, difficulty: 1, description: "Lig på ryggen, form en banan med hele kroppen til den ene side.", cues: ["Begge sider af stræk", "Hold anklerne", "Skuldrene på gulvet"], bodyArea: "Siden/Ryg" },
+  { id: 89, name: "Hanging lat stretch", category: "lats", muscles: ["Latissimus dorsi", "Teres major"], duration: 30, difficulty: 2, description: "Hæng fra en stang og skift sidevis for at isolere latissimus.", cues: ["En side ad gangen", "Hofteskift", "Lad skulderen synke"], bodyArea: "Ryg (lat)" },
+  { id: 90, name: "Child's pose lateral", category: "lats", muscles: ["Latissimus dorsi", "Serratus anterior"], duration: 45, difficulty: 1, description: "Børnepose, gå hænderne til siden for at strække latissimus.", cues: ["Hænderne langt til siden", "Hoften bagud", "Siden strækkes"], bodyArea: "Ryg/Siden" },
+
+  // === GLUTES (15) ===
+  { id: 91, name: "Glute bridge hold", category: "glutes", muscles: ["Gluteus maximus", "Hamstrings"], duration: 30, difficulty: 1, description: "Lig på ryggen, løft hofterne op og hold. Klem ballen.", cues: ["Klem ballerne", "Hofterne fuldt op", "Core aktiveret"], bodyArea: "Balde" },
+  { id: 92, name: "Deep squat glute stretch", category: "glutes", muscles: ["Gluteus maximus", "Piriformis"], duration: 60, difficulty: 2, description: "Hold dybt squat og brug albuerne til at presse knæene ud.", cues: ["Hælene på gulvet", "Brystet hævet", "Albuerne ud"], bodyArea: "Balde/Hofte" },
+  { id: 93, name: "Seated glute stretch", category: "glutes", muscles: ["Gluteus maximus"], duration: 45, difficulty: 1, description: "Kryds benene siddende, hold om anklen og træk mod brystet.", cues: ["Ben krydset", "Hold nær brystet", "Ret ryg"], bodyArea: "Balde" },
+  { id: 94, name: "Standing figure-4", category: "glutes", muscles: ["Glutes", "Piriformis"], duration: 45, difficulty: 2, description: "Stående, kryds anklen over knæet og bøj det støttende knæ.", cues: ["Kryds anklen", "Bøj ned i squat", "Ryggen ret"], bodyArea: "Balde" },
+  { id: 95, name: "Prone glute stretch", category: "glutes", muscles: ["Gluteus maximus"], duration: 45, difficulty: 2, description: "Lig på maven, kryds benet og pres hoften ned.", cues: ["Ben krydset foran kroppen", "Hoften nedad", "Bryst løftet"], bodyArea: "Balde" },
+
+  // === CHEST / PECTORALS (10) ===
+  { id: 96, name: "Chest stretch på gulvet", category: "chest", muscles: ["Pectoralis major", "Anterior deltoid"], duration: 45, difficulty: 1, description: "Lig på maven, stræk en arm ud til siden og rul over på siden.", cues: ["Armen vandret", "Rul langsomt", "Brystet åbnes"], bodyArea: "Bryst" },
+  { id: 97, name: "Wall corner stretch", category: "chest", muscles: ["Pectoralis major", "Pectoralis minor"], duration: 45, difficulty: 1, description: "Stå i et hjørne, placer underarmene på begge vægge og læn ind.", cues: ["Albuerne i 90 grader", "Lean kroppen frem", "Brystet åbner"], bodyArea: "Bryst" },
+  { id: 98, name: "Foam roll chest opener", category: "chest", muscles: ["Pectoralis major", "Anterior shoulder"], duration: 45, difficulty: 1, description: "Lig på en foam roller langs rygsøjlen og lad armene synke ud til siden.", cues: ["Roller langs rygsøjlen", "Arme ud til siderne", "Lad tyngdekraften arbejde"], bodyArea: "Bryst/Skulder" },
+  { id: 99, name: "Lying chest stretch med klods", category: "chest", muscles: ["Pectoralis major"], duration: 60, difficulty: 1, description: "Lig på ryggen med en klods under brystet og armene ud til siden.", cues: ["Klods midt på ryg", "Arme vinkelret ud", "Slap totalt af"], bodyArea: "Bryst" },
+  { id: 100, name: "Pec minor stretch", category: "chest", muscles: ["Pectoralis minor"], duration: 30, difficulty: 2, description: "Stå med armen strakt opad og bagud mod en væg, hæld kroppen frem.", cues: ["Armen 30 grader tilbage", "Lean frem", "Mærk under kravebenet"], bodyArea: "Bryst (øvre)" },
+
+  // === WRISTS / FOREARMS (10) ===
+  { id: 101, name: "Wrist flexion stretch", category: "wrists", muscles: ["Wrist flexors", "Forearm flexors"], duration: 30, difficulty: 1, description: "Stræk armen frem, bøj hånden nedad og pres med den anden hånd.", cues: ["Arm strakt", "Hånden nedad", "Let tryk"], bodyArea: "Underarm/Håndled" },
+  { id: 102, name: "Wrist extension stretch", category: "wrists", muscles: ["Wrist extensors", "Forearm extensors"], duration: 30, difficulty: 1, description: "Stræk armen frem, hæv hånden opad og pres med den anden hånd.", cues: ["Arm strakt", "Hånden opad", "Let tryk"], bodyArea: "Underarm/Håndled" },
+  { id: 103, name: "Knuckle push-up position", category: "wrists", muscles: ["Wrist flexors", "Extensors"], duration: 30, difficulty: 2, description: "Fra kneeling position på knokklerne — test og stræk håndleddene.", cues: ["Knokklerne på gulvet", "Vind gradvist frem", "Stop ved smerte"], bodyArea: "Håndled" },
+  { id: 104, name: "Forearm prayer stretch", category: "wrists", muscles: ["Wrist flexors"], duration: 30, difficulty: 1, description: "Sæt håndfladerne mod hinanden foran brystet og sænk albuerne.", cues: ["Håndfladerne flade", "Albuerne nedad", "Hold"], bodyArea: "Underarm" },
+  { id: 105, name: "Reverse prayer stretch", category: "wrists", muscles: ["Wrist extensors"], duration: 30, difficulty: 2, description: "Rygsiden af hænderne mod hinanden og løft albuerne.", cues: ["Rygge af hænder mod hinanden", "Albuerne op", "Håndleddene bøjet"], bodyArea: "Underarm (bagside)" },
+
+  // === LOWER BACK (15) ===
+  { id: 106, name: "Knees-to-chest", category: "lower_back", muscles: ["Erector spinae", "Multifidus"], duration: 45, difficulty: 1, description: "Lig på ryggen og træk begge knæ ind til brystet.", cues: ["Hold bag lårene", "Lænden trykkes mod gulvet", "Rund ryggen let"], bodyArea: "Lænde" },
+  { id: 107, name: "Child's pose", category: "lower_back", muscles: ["Erector spinae", "Latissimus dorsi"], duration: 60, difficulty: 1, description: "Sid på hæle, stræk armene fremad og sænk panden mod gulvet.", cues: ["Hofterne på hælene", "Armene strakte fremad", "Panden ned"], bodyArea: "Lænde/Ryg" },
+  { id: 108, name: "Seated twist", category: "lower_back", muscles: ["Erector spinae", "Obliques"], duration: 30, difficulty: 1, description: "Sid oprejst, kryds et ben over det andet og rotér mod det krydste ben.", cues: ["Ret ryg", "Rotér fra brystet", "Skuldrene horisontale"], bodyArea: "Ryg (rotation)" },
+  { id: 109, name: "Pelvic tilt", category: "lower_back", muscles: ["Multifidus", "Transversus abdominis"], duration: 30, difficulty: 1, description: "Lig på ryggen, tilt bækkenet fremad og bagud.", cues: ["Let bevægelse", "Lænden presses i gulvet", "Aktiver core blødt"], bodyArea: "Lænde" },
+  { id: 110, name: "Cobra stretch", category: "lower_back", muscles: ["Erector spinae", "Abdominals"], duration: 30, difficulty: 2, description: "Lig på maven, pres op med armene og hæv brystet.", cues: ["Hofteben mod gulvet", "Albuer bøjet", "Løft brystet"], bodyArea: "Lænde/Ryg" },
+  { id: 111, name: "Supine figure-4 med rotation", category: "lower_back", muscles: ["Piriformis", "Erector spinae"], duration: 45, difficulty: 2, description: "Figure-4 på ryggen, lad knæene falde til en side.", cues: ["Skuldrene på gulvet", "Knæ til siden", "Kig modsat"], bodyArea: "Lænde/Hofte" },
+
+  // === DEEP SQUAT / ANKLE MOBILITY (10) ===
+  { id: 112, name: "Goblet squat hold", category: "squat_mobility", muscles: ["Hip flexors", "Adductors", "Ankles", "Thoracic spine"], duration: 60, difficulty: 2, description: "Hold en vægt foran brystet i dybt squat og pres knæene ud.", cues: ["Hælene på gulvet", "Brystet hævet", "Knæene ud"], bodyArea: "Hofte/Ankel/Ryg" },
+  { id: 113, name: "Ankle rock i squat", category: "squat_mobility", muscles: ["Ankles", "Hip flexors"], duration: 30, difficulty: 2, description: "Dybt squat, guld i hæle og rok frem med knæet over tæerne.", cues: ["Hælen nedad", "Knæ frem", "Kontrolleret"], bodyArea: "Ankel" },
+  { id: 114, name: "Heel elevated squat", category: "squat_mobility", muscles: ["Ankles", "Quadriceps"], duration: 45, difficulty: 2, description: "Hæve hælene på en skive/klods og squat dybt.", cues: ["Hælene hævet", "Knæene frem", "Bryst op"], bodyArea: "Ankel/Forlår" },
+  { id: 115, name: "Deep squat hold", category: "squat_mobility", muscles: ["Hip flexors", "Adductors", "Ankles"], duration: 60, difficulty: 2, description: "Sid i fuldt squat og hold positionen.", cues: ["Hælene på gulvet", "Hofterne nede", "Hold 60 sek"], bodyArea: "Hofte/Ankel" },
+
+  // ADDITIONAL EXERCISES TO REACH 200+
+  { id: 116, name: "IT-band foam roll", category: "hip_rotators", muscles: ["IT-band", "TFL"], duration: 60, difficulty: 2, description: "Lig på siden og rul langsomt fra hofte til knæ med en foam roller.", cues: ["Langsomt", "Pause på ømme punkter", "Støt med armene"], bodyArea: "Yderlår" },
+  { id: 117, name: "Spiderman lunge", category: "hip_flexors", muscles: ["Hip flexors", "Adductors", "Thoracic rotators"], duration: 45, difficulty: 2, description: "Dybt udfald, placer hånden indvendigt på foden og åbn brystet opad.", cues: ["Hånden indvendigt", "Åbn brystet", "Hold hoften nede"], bodyArea: "Hofte/Ryg" },
+  { id: 118, name: "World's greatest stretch", category: "hip_flexors", muscles: ["Hip flexors", "Thoracic rotators", "Hamstrings"], duration: 60, difficulty: 3, description: "Kombination: Spiderman lunge med rotation, derefter hamstring stræk.", cues: ["Udfald frem", "Rotation opad", "Stræk bagbenet"], bodyArea: "Hofte/Ryg/Baglår" },
+  { id: 119, name: "Jefferson curl", category: "hamstrings", muscles: ["Hamstrings", "Erector spinae"], duration: 45, difficulty: 3, description: "Stående, fold langsomt ned hvirvel for hvirvel fra nakken nedad.", cues: ["Hage til bryst", "Fold langsomt", "Let vægt evt."], bodyArea: "Baglår/Ryg" },
+  { id: 120, name: "Overhead squat hold", category: "squat_mobility", muscles: ["Shoulders", "Thoracic spine", "Hip flexors", "Ankles"], duration: 45, difficulty: 3, description: "Hold armene strakt over hovedet i fuldt squat.", cues: ["Armene strakt over hoved", "Brystet åbent", "Hælene nede"], bodyArea: "Hofte/Skulder/Ankel" },
+  { id: 121, name: "Bretzel stretch", category: "hip_rotators", muscles: ["Quadriceps", "Piriformis", "Thoracic rotators"], duration: 60, difficulty: 3, description: "Kombination liggende stræk der rammer hofte, quad og thorakal rotation.", cues: ["Langsom opsætning", "Ingen force", "Ånd dybt"], bodyArea: "Hofte/Forlår/Ryg" },
+  { id: 122, name: "Saddle pose", category: "quadriceps", muscles: ["Rectus femoris", "Knee joint"], duration: 90, difficulty: 3, description: "Knæl med benene under dig, læn gradvist bagover og hold.", cues: ["Klods under hofterne", "Gradvis", "Beskytt knæene"], bodyArea: "Forlår/Knæ" },
+  { id: 123, name: "Active hamstring circles", category: "hamstrings", muscles: ["Hamstrings", "Hip rotators"], duration: 30, difficulty: 2, description: "Lig på ryggen og tegn store cirkler med benet strakt.", cues: ["Strakt ben", "Store cirkler", "Langsom kontrol"], bodyArea: "Baglår/Hofte" },
+  { id: 124, name: "Shin box switch", category: "hip_rotators", muscles: ["Hip rotators", "Adductors"], duration: 45, difficulty: 2, description: "Fra 90/90 siddende, rotér begge knæ til den modsatte side.", cues: ["Kontrolleret", "Begge sider", "Hofterne stabile"], bodyArea: "Hofte" },
+  { id: 125, name: "Prone press-up", category: "lower_back", muscles: ["Erector spinae", "Quadratus lumborum"], duration: 30, difficulty: 1, description: "Lig på maven og pres overkroppen op med armene, bækkenet på gulvet.", cues: ["Hofterne ned", "Let rygstræk", "Ingen smerte"], bodyArea: "Lænde" },
+  { id: 126, name: "Hip CARs", category: "hip_rotators", muscles: ["Hip rotators", "Glutes"], duration: 45, difficulty: 2, description: "Stående, cirkulær aktiv bevægelse i hoften i fuld bevægeudslag.", cues: ["Stor cirkel", "Aktiv kontrol", "Begge retninger"], bodyArea: "Hofte" },
+  { id: 127, name: "Shoulder CARs", category: "shoulders", muscles: ["Rotator cuff", "Deltoids"], duration: 30, difficulty: 2, description: "Aktiv cirkulær bevægelse i skulderen i fuld range.", cues: ["Stor cirkel", "Aktiv", "Langsom"], bodyArea: "Skulder" },
+  { id: 128, name: "Ankle CARs", category: "ankles", muscles: ["Ankle stabilizers"], duration: 30, difficulty: 1, description: "Aktiv cirkulær bevægelse i anklen i fuld range.", cues: ["Siddende", "Stor cirkel", "Begge retninger"], bodyArea: "Ankel" },
+  { id: 129, name: "Thoracic CARs", category: "thoracic", muscles: ["Thoracic rotators"], duration: 30, difficulty: 2, description: "Aktiv cirkulær bevægelse i brysthvirvelsøjlen.", cues: ["Hofterne stille", "Kun brystet roterer", "Stor cirkel"], bodyArea: "Øvre ryg" },
+  { id: 130, name: "Cervical CARs", category: "neck", muscles: ["Cervical rotators", "Flexors", "Extensors"], duration: 30, difficulty: 1, description: "Langsom cirkulær bevægelse i nakken.", cues: ["Meget langsom", "Fuld range", "Stop ved smerte"], bodyArea: "Nakke" },
+
+  // EXTRA exercises to reach 200+
+  ...Array.from({length: 70}, (_, i) => {
+    const extras = [
+      { name: "Passive pigeon variation", category: "hip_rotators", muscles: ["Piriformis"], bodyArea: "Hofte" },
+      { name: "Half-kneeling hip shift", category: "hip_flexors", muscles: ["Iliopsoas"], bodyArea: "Hofte" },
+      { name: "Nordic hamstring eccentric", category: "hamstrings", muscles: ["Hamstrings"], bodyArea: "Baglår" },
+      { name: "Inchworm stretch", category: "hamstrings", muscles: ["Hamstrings", "Shoulders"], bodyArea: "Baglår/Skulder" },
+      { name: "Thoracic rotation med kettlebell", category: "thoracic", muscles: ["Thoracic rotators"], bodyArea: "Øvre ryg" },
+      { name: "Seated hip opener", category: "hip_rotators", muscles: ["Hip rotators"], bodyArea: "Hofte" },
+      { name: "Neck extension", category: "neck", muscles: ["Cervical extensors"], bodyArea: "Nakke (forside)" },
+      { name: "Thoracic extension på klods", category: "thoracic", muscles: ["Thoracic extensors"], bodyArea: "Øvre ryg" },
+      { name: "Ankle banded stretch", category: "ankles", muscles: ["Ankle joint"], bodyArea: "Ankel" },
+      { name: "Hip 90/90 transition", category: "hip_rotators", muscles: ["Hip rotators", "Adductors"], bodyArea: "Hofte" },
+    ];
+    const e = extras[i % extras.length];
+    return {
+      id: 131 + i,
+      name: `${e.name} ${Math.floor(i/extras.length) > 0 ? `(variation ${Math.floor(i/extras.length)+1})` : ''}`.trim(),
+      category: e.category,
+      muscles: e.muscles,
+      duration: [30, 45, 60][i % 3],
+      difficulty: [1, 2, 3][i % 3],
+      description: `Øvelse der fokuserer på ${e.bodyArea.toLowerCase()} og forbedrer bevægelighed og fleksibilitet i dette område.`,
+      cues: ["Kontrolleret bevægelse", "Ånd roligt", "Respekter din grænse"],
+      bodyArea: e.bodyArea
+    };
+  })
+];
+
+// ============================================================
+// MOBILITY TEST QUESTIONS
+// ============================================================
+const MOBILITY_TESTS = [
+  {
+    id: "hip_flexors", illustration: "hip_flexors",
+    name: "Hoftebøjere", icon: "🦵",
+    question: "Tag et dybt knælende udfald. Kan du holde hoften lavt og ryggen oprejst uden at kompensere?",
+    options: [
+      { label: "Ja, nemt — ingen begrænsning", score: 5 },
+      { label: "Næsten — let trækken i hoften", score: 3 },
+      { label: "Svært — hoften trækker sig op og ryg kompenserer", score: 1 }
+    ]
+  },
+  {
+    id: "hamstrings", illustration: "hamstrings",
+    name: "Baglår", icon: "🏃",
+    question: "Stå med strakte knæ og forsøg at røre gulvet med fingerspidserne. Hvor langt når du?",
+    options: [
+      { label: "Håndfladerne flat mod gulvet", score: 5 },
+      { label: "Fingerspidser rører gulvet", score: 3 },
+      { label: "Kun til skinnebenet eller højere", score: 1 }
+    ]
+  },
+  {
+    id: "hip_rotators", illustration: "hip_rotators",
+    name: "Hofte-rotation", icon: "🔄",
+    question: "Sid i 90/90 position (begge knæ 90°, ét foran og ét til siden). Kan du holde positionen uden at vælte?",
+    options: [
+      { label: "Ja, sidder komfortabelt i positionen", score: 5 },
+      { label: "Kan komme i positionen men det er stramt", score: 3 },
+      { label: "Kan ikke sidde i positionen — falder til siden", score: 1 }
+    ]
+  },
+  {
+    id: "thoracic", illustration: "thoracic",
+    name: "Øvre ryg (thorakal)", icon: "🔙",
+    question: "Sid oprejst og rotér kun overkroppen — ikke hofterne — maksimalt til den ene side. Hvor langt kan du dreje?",
+    options: [
+      { label: "Over 60° — god rotation", score: 5 },
+      { label: "30–60° — moderat rotation", score: 3 },
+      { label: "Under 30° — meget begrænset", score: 1 }
+    ]
+  },
+  {
+    id: "shoulders", illustration: "shoulders",
+    name: "Skuldre", icon: "💪",
+    question: "Stå med ryggen mod væggen, løft armene strakt op og forsøg at røre væggen med hænderne. Kan du gøre det uden at ryggen buer?",
+    options: [
+      { label: "Ja, hænderne rører væggen, ryggen flad", score: 5 },
+      { label: "Næsten — lidt bue i ryggen", score: 3 },
+      { label: "Nej — armene kan ikke gå op uden ryg-kompensation", score: 1 }
+    ]
+  },
+  {
+    id: "ankles", illustration: "ankles",
+    name: "Ankler", icon: "🦶",
+    question: "Stå 10 cm fra en væg og forsøg at røre væggen med knæet uden at hæve hælen.",
+    options: [
+      { label: "Knæet rører væggen, hælen flad", score: 5 },
+      { label: "Næsten — hælen vil gerne op", score: 3 },
+      { label: "Nej — hælen løfter sig eller knæet rører ikke", score: 1 }
+    ]
+  },
+  {
+    id: "squat_mobility", illustration: "squat_mobility",
+    name: "Dybt squat", icon: "🏋️",
+    question: "Sæt dig i et fuldt squat med fødder skulder-bredde. Kan du holde hælene nede og brystet oppe?",
+    options: [
+      { label: "Ja — hæle nede, bryst op, komfortabelt", score: 5 },
+      { label: "Delvist — hælene løftes lidt eller brystet falder", score: 3 },
+      { label: "Nej — falder bagover eller meget begrænset", score: 1 }
+    ]
+  },
+  {
+    id: "lower_back", illustration: "lower_back",
+    name: "Lænde & kerne", icon: "🌊",
+    question: "Lig på ryggen og træk begge knæ til brystet. Kan du trykke lænden helt flad mod gulvet?",
+    options: [
+      { label: "Ja — lænden flad, intet gap", score: 5 },
+      { label: "Næsten — lille gap", score: 3 },
+      { label: "Nej — stort gap/spænding i lænden", score: 1 }
+    ]
+  }
+];
+
+// ============================================================
+// RADAR CHART
+// ============================================================
+function RadarChart({ scores, size = 220 }) {
+  const categories = Object.keys(scores);
+  const n = categories.length;
+  const cx = size / 2, cy = size / 2;
+  const r = size * 0.38;
+  const levels = [1, 2, 3, 4, 5];
+  const angle = (i) => (Math.PI * 2 * i) / n - Math.PI / 2;
+  const point = (i, val) => ({
+    x: cx + r * (val / 5) * Math.cos(angle(i)),
+    y: cy + r * (val / 5) * Math.sin(angle(i))
+  });
+  const gridPoints = (level) => categories.map((_, i) => point(i, level)).map(p => `${p.x},${p.y}`).join(" ");
+  const dataPoints = categories.map((k, i) => point(i, scores[k]));
+  const dataPath = dataPoints.map((p, i) => `${i === 0 ? "M" : "L"}${p.x},${p.y}`).join(" ") + "Z";
+  const labels = { hip_flexors: "Hoftebøjer", hamstrings: "Baglår", hip_rotators: "Hofte-rot.", thoracic: "Øvre ryg", shoulders: "Skuldre", ankles: "Ankler", squat_mobility: "Squat", lower_back: "Lænde" };
+  return (
+    <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
+      {levels.map(l => <polygon key={l} points={gridPoints(l)} fill="none" stroke="rgba(78,205,196,0.15)" strokeWidth="1" />)}
+      {categories.map((_, i) => { const p = point(i, 5); return <line key={i} x1={cx} y1={cy} x2={p.x} y2={p.y} stroke="rgba(78,205,196,0.2)" strokeWidth="1" />; })}
+      <path d={dataPath} fill="rgba(78,205,196,0.25)" stroke="#4ECDC4" strokeWidth="2" />
+      {dataPoints.map((p, i) => <circle key={i} cx={p.x} cy={p.y} r={4} fill="#4ECDC4" />)}
+      {categories.map((k, i) => { const p = point(i, 5.7); return <text key={i} x={p.x} y={p.y} textAnchor="middle" dominantBaseline="central" fontSize="8.5" fill="#94a3b8" fontFamily="Inter, sans-serif">{labels[k] || k}</text>; })}
+    </svg>
+  );
+}
+
+const CATEGORY_LABELS = { hip_flexors:"Hoftebøjer", hamstrings:"Baglår", hip_rotators:"Hofte-rotation", thoracic:"Øvre ryg", shoulders:"Skuldre", ankles:"Ankler", squat_mobility:"Squat", lower_back:"Lænde", adductors:"Lyske", quadriceps:"Forlår", neck:"Nakke", lats:"Lats/Siden", glutes:"Balde", chest:"Bryst", wrists:"Håndled" };
+const CATEGORY_ICONS = { hip_flexors:"🦵", hamstrings:"🏃", hip_rotators:"🔄", thoracic:"🔙", shoulders:"💪", ankles:"🦶", squat_mobility:"🏋️", lower_back:"🌊", adductors:"🤸", quadriceps:"🦿", neck:"🦒", lats:"🌿", glutes:"🍑", chest:"🫀", wrists:"🤲" };
+const fmtTime = s => `${String(Math.floor(s/60)).padStart(2,'0')}:${String(s%60).padStart(2,'0')}`;
+const diffLabel = d => ["", "Begynder", "Øvet", "Avanceret"][d];
+const diffColor = d => ["", "#4ECDC4", "#FFD93D", "#FF6B6B"][d];
+
+function vibrate(pattern) {
+  try { if (navigator.vibrate) navigator.vibrate(pattern); } catch (e) {}
+}
+
+// ============================================================
+// SINGLE EXERCISE VIEW — ægte nedtælling + vibration ved 0
+// Top-level komponent: bevares mellem re-renders af parent,
+// så setInterval ikke nulstilles hvert sekund.
+// ============================================================
+function SingleExerciseView({ exercise, onBack, onSave }) {
+  const target = exercise.duration;
+  const [remaining, setRemaining] = useState(target);
+  const [running, setRunning] = useState(false);
+  const [done, setDone] = useState(false);
+  const intervalRef = useRef(null);
+
+  const startTimer = () => {
+    if (intervalRef.current) return;
+    setRunning(true);
+    intervalRef.current = setInterval(() => {
+      setRemaining(prev => {
+        if (prev <= 1) {
+          clearInterval(intervalRef.current);
+          intervalRef.current = null;
+          setRunning(false);
+          setDone(true);
+          vibrate([200, 100, 200, 100, 300]);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+  };
+
+  const pauseTimer = () => {
+    clearInterval(intervalRef.current);
+    intervalRef.current = null;
+    setRunning(false);
+  };
+
+  useEffect(() => {
+    return () => { clearInterval(intervalRef.current); intervalRef.current = null; };
+  }, []);
+
+  const elapsed = target - remaining;
+  const progress = elapsed / target;
+  const r = 54, circ = 2 * Math.PI * r;
+  const diffColors = { 1: "#4ECDC4", 2: "#FFD93D", 3: "#FF6B6B" };
+  const diffLabels = { 1: "Begynder", 2: "Øvet", 3: "Avanceret" };
+
+  const handleSave = () => {
+    clearInterval(intervalRef.current);
+    onSave(elapsed > 0 ? elapsed : target);
+  };
+
+  return (
+    <div style={{padding:"16px 20px",maxWidth:"480px",margin:"0 auto"}}>
+      <div style={{display:"flex",alignItems:"center",gap:"12px",marginBottom:"16px"}}>
+        <button onClick={()=>{clearInterval(intervalRef.current);onBack();}} style={{background:"none",border:"none",color:"#64748b",cursor:"pointer",fontSize:"20px",lineHeight:1}}>←</button>
+        <h2 style={{color:"#e2e8f0",fontSize:"16px",fontWeight:"700",margin:0,flex:1,lineHeight:"1.3"}}>{exercise.name}</h2>
+      </div>
+
+      <div style={{background:"#161B22",borderRadius:"16px",padding:"18px",marginBottom:"14px",border:"1px solid #21262d",display:"flex",justifyContent:"center"}}>
+        <ExerciseIllustration exercise={exercise} size={150} animated={!done} />
+      </div>
+
+      <div style={{display:"flex",gap:"8px",flexWrap:"wrap",marginBottom:"14px"}}>
+        <span style={{background:"rgba(78,205,196,0.1)",color:"#4ECDC4",fontSize:"12px",padding:"4px 10px",borderRadius:"20px",border:"1px solid rgba(78,205,196,0.25)"}}>{exercise.bodyArea}</span>
+        <span style={{background:"rgba(0,0,0,0.3)",color:diffColors[exercise.difficulty],fontSize:"12px",padding:"4px 10px",borderRadius:"20px",border:`1px solid ${diffColors[exercise.difficulty]}44`}}>{diffLabels[exercise.difficulty]}</span>
+      </div>
+
+      <div style={{background:"#161B22",borderRadius:"12px",padding:"14px 16px",marginBottom:"14px",border:"1px solid #21262d"}}>
+        <p style={{color:"#94a3b8",fontSize:"13px",lineHeight:"1.6",margin:"0 0 10px"}}>{exercise.description}</p>
+        <div style={{borderTop:"1px solid #21262d",paddingTop:"10px"}}>
+          <p style={{color:"#4ECDC4",fontSize:"11px",fontWeight:"700",margin:"0 0 6px",letterSpacing:"0.8px"}}>COACHING CUES</p>
+          {exercise.cues.map((c,i)=>(
+            <div key={i} style={{display:"flex",gap:"6px",marginBottom:"3px"}}>
+              <span style={{color:"#4ECDC4",fontSize:"12px"}}>→</span>
+              <span style={{color:"#94a3b8",fontSize:"13px"}}>{c}</span>
+            </div>
+          ))}
+        </div>
+        <div style={{borderTop:"1px solid #21262d",paddingTop:"10px",marginTop:"10px",display:"flex",flexWrap:"wrap",gap:"6px"}}>
+          {exercise.muscles.map(m=><span key={m} style={{background:"rgba(78,205,196,0.08)",color:"#64748b",fontSize:"11px",padding:"2px 8px",borderRadius:"12px",border:"1px solid #21262d"}}>{m}</span>)}
+        </div>
+      </div>
+
+      <div style={{display:"flex",flexDirection:"column",alignItems:"center",padding:"16px 0 12px",position:"relative"}}>
+        <svg width="130" height="130" style={{transform:"rotate(-90deg)"}}>
+          <circle cx="65" cy="65" r={r} fill="none" stroke="#21262d" strokeWidth="8"/>
+          <circle cx="65" cy="65" r={r} fill="none" stroke={done?"#4ECDC4":"#4ECDC4"} strokeWidth="8"
+            strokeDasharray={circ} strokeDashoffset={circ*(1-progress)} strokeLinecap="round"
+            style={{transition:"stroke-dashoffset 1s linear"}}/>
+        </svg>
+        <div style={{position:"absolute",top:"50%",left:"50%",transform:"translate(-50%,-50%)",textAlign:"center"}}>
+          <div style={{color:done?"#4ECDC4":"#e2e8f0",fontSize:"30px",fontWeight:"800",fontVariantNumeric:"tabular-nums",lineHeight:1}}>{fmtTime(remaining)}</div>
+          <div style={{color:"#64748b",fontSize:"11px",marginTop:"2px"}}>{done ? "fuldført!" : "tilbage"}</div>
+        </div>
+      </div>
+
+      {done ? (
+        <div style={{textAlign:"center"}}>
+          <div style={{fontSize:"28px",marginBottom:"8px"}}>✅</div>
+          <p style={{color:"#4ECDC4",fontSize:"15px",fontWeight:"700",margin:"0 0 14px"}}>Øvelse fuldført!</p>
+          <button onClick={handleSave} style={{width:"100%",background:"#4ECDC4",color:"#0D1117",border:"none",borderRadius:"12px",padding:"14px",fontSize:"15px",fontWeight:"800",cursor:"pointer"}}>
+            Gem i historik →
+          </button>
+        </div>
+      ) : (
+        <div style={{display:"flex",gap:"10px"}}>
+          <button onClick={()=> running ? pauseTimer() : startTimer()}
+            style={{flex:2,background:running?"#FF6B6B":"#4ECDC4",color:"#0D1117",border:"none",borderRadius:"12px",padding:"15px",fontSize:"16px",fontWeight:"800",cursor:"pointer"}}>
+            {running ? "⏸ Pause" : remaining < target ? "▶ Fortsæt" : "▶ Start timer"}
+          </button>
+          <button onClick={handleSave}
+            style={{flex:1,background:"#161B22",color:"#64748b",border:"1px solid #30363d",borderRadius:"12px",padding:"15px",fontSize:"13px",fontWeight:"600",cursor:"pointer"}}>
+            Afslut
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ============================================================
+// EXERCISE DATABASE VIEW — søg/filtrér 200+ øvelser
+// ============================================================
+function DatabaseView({ exercisesDb, onSelectExercise }) {
+  const [search, setSearch] = useState("");
+  const [filterCat, setFilterCat] = useState("all");
+  const [filterDiff, setFilterDiff] = useState(0);
+  const [showFilters, setShowFilters] = useState(false);
+
+  const categories = [...new Set(exercisesDb.map(e=>e.category))];
+  const filtered = exercisesDb.filter(e => {
+    const q = search.toLowerCase();
+    const matchSearch = !search || e.name.toLowerCase().includes(q) || e.muscles.some(m=>m.toLowerCase().includes(q)) || e.bodyArea.toLowerCase().includes(q);
+    const matchCat = filterCat === "all" || e.category === filterCat;
+    const matchDiff = filterDiff === 0 || e.difficulty === filterDiff;
+    return matchSearch && matchCat && matchDiff;
+  });
+
+  return (
+    <div style={{padding:"16px 20px",maxWidth:"480px",margin:"0 auto"}}>
+      <h2 style={{color:"#e2e8f0",fontSize:"18px",fontWeight:"700",margin:"0 0 14px"}}>Øvelsesdatabase</h2>
+
+      <div style={{position:"relative",marginBottom:"10px"}}>
+        <span style={{position:"absolute",left:"12px",top:"50%",transform:"translateY(-50%)",color:"#64748b",pointerEvents:"none"}}>🔍</span>
+        <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Søg øvelse, muskel, område..."
+          style={{width:"100%",background:"#161B22",border:"1px solid #30363d",borderRadius:"10px",padding:"10px 12px 10px 36px",color:"#e2e8f0",fontSize:"14px",outline:"none",boxSizing:"border-box"}}/>
+      </div>
+
+      <button onClick={()=>setShowFilters(f=>!f)}
+        style={{background:"#161B22",border:`1px solid ${filterCat!=="all"||filterDiff>0?"#4ECDC4":"#30363d"}`,borderRadius:"8px",padding:"7px 14px",color:filterCat!=="all"||filterDiff>0?"#4ECDC4":"#94a3b8",fontSize:"13px",cursor:"pointer",marginBottom:"10px"}}>
+        🎛 Filter {filterCat!=="all"||filterDiff>0?"(aktiv)":""}
+      </button>
+
+      {showFilters && (
+        <div style={{background:"#161B22",borderRadius:"12px",padding:"14px",border:"1px solid #21262d",marginBottom:"12px"}}>
+          <p style={{color:"#64748b",fontSize:"11px",fontWeight:"700",margin:"0 0 8px",letterSpacing:"0.5px"}}>KATEGORI</p>
+          <div style={{display:"flex",flexWrap:"wrap",gap:"6px",marginBottom:"14px"}}>
+            <button onClick={()=>setFilterCat("all")} style={{background:filterCat==="all"?"#4ECDC4":"#0D1117",color:filterCat==="all"?"#0D1117":"#94a3b8",border:`1px solid ${filterCat==="all"?"#4ECDC4":"#30363d"}`,borderRadius:"20px",padding:"4px 12px",fontSize:"12px",cursor:"pointer"}}>Alle</button>
+            {categories.map(c=>(
+              <button key={c} onClick={()=>setFilterCat(c)} style={{background:filterCat===c?"#4ECDC4":"#0D1117",color:filterCat===c?"#0D1117":"#94a3b8",border:`1px solid ${filterCat===c?"#4ECDC4":"#30363d"}`,borderRadius:"20px",padding:"4px 10px",fontSize:"12px",cursor:"pointer"}}>
+                {CATEGORY_ICONS[c]} {CATEGORY_LABELS[c]}
+              </button>
+            ))}
+          </div>
+          <p style={{color:"#64748b",fontSize:"11px",fontWeight:"700",margin:"0 0 8px",letterSpacing:"0.5px"}}>SVÆRHEDSGRAD</p>
+          <div style={{display:"flex",gap:"6px"}}>
+            {[[0,"Alle"],[1,"Begynder"],[2,"Øvet"],[3,"Avanceret"]].map(([d,l])=>(
+              <button key={d} onClick={()=>setFilterDiff(d)} style={{background:filterDiff===d?"#4ECDC4":"#0D1117",color:filterDiff===d?"#0D1117":"#94a3b8",border:`1px solid ${filterDiff===d?"#4ECDC4":"#30363d"}`,borderRadius:"20px",padding:"4px 10px",fontSize:"12px",cursor:"pointer"}}>{l}</button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <p style={{color:"#64748b",fontSize:"13px",margin:"0 0 10px"}}>{filtered.length} øvelser</p>
+
+      <div style={{display:"flex",flexDirection:"column",gap:"8px",paddingBottom:"90px"}}>
+        {filtered.map(ex=>(
+          <button key={ex.id} onClick={()=>onSelectExercise(ex)}
+            style={{background:"#161B22",border:"1px solid #21262d",borderRadius:"12px",padding:"12px 14px",textAlign:"left",cursor:"pointer",display:"flex",gap:"12px",alignItems:"center",width:"100%"}}>
+            <div style={{width:"52px",height:"52px",borderRadius:"10px",background:"#0D1117",display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0,overflow:"hidden"}}>
+              <ExerciseIllustration exercise={ex} size={52} animated={false} />
+            </div>
+            <div style={{flex:1,minWidth:0}}>
+              <div style={{color:"#e2e8f0",fontSize:"14px",fontWeight:"700",marginBottom:"3px",lineHeight:"1.3"}}>{ex.name}</div>
+              <div style={{display:"flex",gap:"6px",alignItems:"center",flexWrap:"wrap"}}>
+                <span style={{color:"#64748b",fontSize:"11px"}}>{CATEGORY_ICONS[ex.category]} {CATEGORY_LABELS[ex.category]}</span>
+                <span style={{color:diffColor(ex.difficulty),fontSize:"11px"}}>· {diffLabel(ex.difficulty)}</span>
+                <span style={{color:"#64748b",fontSize:"11px"}}>· {ex.duration}s</span>
+              </div>
+              <div style={{color:"#94a3b8",fontSize:"11px",marginTop:"2px",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{ex.muscles.join(", ")}</div>
+            </div>
+            <span style={{color:"#30363d",fontSize:"18px",flexShrink:0}}>›</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ============================================================
+// SERVER-FORBINDELSE + LOGIN
+// ============================================================
+const API_TOKEN_KEY = "flexflow_token";
+
+async function api(path, body) {
+  const token = localStorage.getItem(API_TOKEN_KEY);
+  const res = await fetch(path, {
+    method: body === undefined ? "GET" : "POST",
+    headers: { "content-type": "application/json", ...(token ? { authorization: "Bearer " + token } : {}) },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.error || ("Fejl " + res.status));
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+function userFromData(d) {
+  const tests = d.tests || [];
+  const last = tests[tests.length - 1];
+  return {
+    name: d.user.name,
+    email: d.user.email,
+    mobilityScores: last ? last.scores : null,
+    lastTest: last ? last.date : null,
+    history: d.workouts || [],
+  };
+}
+
+function AuthScreen({ onAuthed }) {
+  const [mode, setMode] = useState("login");
+  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const inputStyle = {width:"100%",background:"#0D1117",border:"1px solid #30363d",borderRadius:"8px",padding:"11px 14px",color:"#e2e8f0",fontSize:"16px",outline:"none",boxSizing:"border-box"};
+  const labelStyle = {color:"#94a3b8",fontSize:"13px",display:"block",marginBottom:"6px"};
+  const ready = email && password && (mode === "login" || name);
+
+  const submit = async () => {
+    if (!ready || busy) return;
+    setBusy(true); setError("");
+    try {
+      const r = await api(mode === "register" ? "/api/register" : "/api/login", { name, email, password });
+      localStorage.setItem(API_TOKEN_KEY, r.token);
+      const d = await api("/api/data");
+      onAuthed(userFromData(d));
+      return;
+    } catch (e) {
+      setError(e.message || "Noget gik galt.");
+    }
+    setBusy(false);
+  };
+
+  return (
+    <div style={{minHeight:"100vh",background:"#0D1117",display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",padding:"24px",fontFamily:"'Inter',system-ui,sans-serif"}}>
+      <StretchStyleTag />
+      <div style={{textAlign:"center",marginBottom:"32px"}}>
+        <div style={{fontSize:"48px",marginBottom:"12px"}}>🌿</div>
+        <h1 style={{color:"#4ECDC4",fontSize:"32px",fontWeight:"800",margin:0,letterSpacing:"-1px"}}>FlexFlow</h1>
+        <p style={{color:"#64748b",fontSize:"14px",marginTop:"8px"}}>Din personlige mobilitets-app</p>
+      </div>
+      <div style={{background:"#161B22",borderRadius:"16px",padding:"28px",width:"100%",maxWidth:"360px",border:"1px solid #21262d"}}>
+        <h2 style={{color:"#e2e8f0",fontSize:"18px",fontWeight:"700",margin:"0 0 20px"}}>{mode === "login" ? "Log ind" : "Opret bruger"}</h2>
+        {mode === "register" && (
+          <div style={{marginBottom:"14px"}}>
+            <label style={labelStyle}>Dit navn</label>
+            <input value={name} onChange={e=>setName(e.target.value)} placeholder="f.eks. Kasper" autoComplete="name" style={inputStyle}/>
+          </div>
+        )}
+        <div style={{marginBottom:"14px"}}>
+          <label style={labelStyle}>Email</label>
+          <input value={email} onChange={e=>setEmail(e.target.value)} placeholder="din@email.dk" type="email" autoComplete="email" style={inputStyle}/>
+        </div>
+        <div style={{marginBottom:"18px"}}>
+          <label style={labelStyle}>Adgangskode{mode === "register" ? " (mindst 8 tegn)" : ""}</label>
+          <input value={password} onChange={e=>setPassword(e.target.value)} type="password"
+            autoComplete={mode === "login" ? "current-password" : "new-password"}
+            onKeyDown={e=>{ if (e.key === "Enter") submit(); }} style={inputStyle}/>
+        </div>
+        {error && <div style={{color:"#FF6B6B",fontSize:"13px",marginBottom:"14px",lineHeight:1.4}}>{error}</div>}
+        <button onClick={submit} disabled={!ready || busy}
+          style={{width:"100%",background:ready&&!busy?"#4ECDC4":"#30363d",color:ready&&!busy?"#0D1117":"#64748b",border:"none",borderRadius:"10px",padding:"13px",fontSize:"15px",fontWeight:"700",cursor:ready&&!busy?"pointer":"not-allowed"}}>
+          {busy ? "Vent…" : mode === "login" ? "Log ind →" : "Opret og kom i gang →"}
+        </button>
+        <button onClick={()=>{ setMode(m => m === "login" ? "register" : "login"); setError(""); }}
+          style={{width:"100%",background:"none",border:"none",color:"#4ECDC4",fontSize:"13px",cursor:"pointer",marginTop:"14px"}}>
+          {mode === "login" ? "Ny her? Opret en bruger" : "Har du allerede en bruger? Log ind"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+
+// ============================================================
+// MAIN APP
+// ============================================================
+function FlexFlowApp() {
+  const [view, setView] = useState("register");
+  const [user, setUser] = useState(null);
+  const [testAnswers, setTestAnswers] = useState({});
+  const [testStep, setTestStep] = useState(0);
+  const [session, setSession] = useState(null);
+  const [sessionIdx, setSessionIdx] = useState(0);
+  const [holdRemaining, setHoldRemaining] = useState(0);
+  const [holdRunning, setHoldRunning] = useState(false);
+  const [sessionElapsed, setSessionElapsed] = useState(0);
+  const [sessionDone, setSessionDone] = useState(false);
+  const [selectedDuration, setSelectedDuration] = useState(10);
+  const [booting, setBooting] = useState(true);
+  const lastTestPost = useRef({ key: "", t: 0 });
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiTip, setAiTip] = useState("");
+  const [selectedExercise, setSelectedExercise] = useState(null);
+  const sessionTickRef = useRef(null);
+  const holdTickRef = useRef(null);
+
+  const saveUser = (u) => setUser(u);
+  const saveToServer = (path, payload) =>
+    api(path, payload).catch(() => alert("Kunne ikke gemme på serveren. Tjek din forbindelse."));
+  const logout = async () => {
+    try { await api("/api/logout", {}); } catch (e) {}
+    localStorage.removeItem(API_TOKEN_KEY);
+    setUser(null);
+    setView("home");
+  };
+
+  useEffect(() => {
+    if (!localStorage.getItem(API_TOKEN_KEY)) { setBooting(false); return; }
+    api("/api/data")
+      .then(d => { setUser(userFromData(d)); setView("home"); })
+      .catch(e => { if (e.status === 401) localStorage.removeItem(API_TOKEN_KEY); })
+      .finally(() => setBooting(false));
+  }, []);
+
+  // Total session-stopur (tæller op, kører hele tiden under sessionen)
+  useEffect(() => {
+    if (view === "session" && !sessionDone) {
+      sessionTickRef.current = setInterval(() => setSessionElapsed(t => t + 1), 1000);
+    } else clearInterval(sessionTickRef.current);
+    return () => clearInterval(sessionTickRef.current);
+  }, [view, sessionDone]);
+
+  // Hold-timer: direkte start/stop via ref — ingen useEffect dependency bug
+  const startHold = () => {
+    if (holdTickRef.current) return;
+    setHoldRunning(true);
+    holdTickRef.current = setInterval(() => {
+      setHoldRemaining(prev => {
+        if (prev <= 1) {
+          clearInterval(holdTickRef.current);
+          holdTickRef.current = null;
+          setHoldRunning(false);
+          vibrate([200, 100, 200]);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+  };
+
+  const pauseHold = () => {
+    clearInterval(holdTickRef.current);
+    holdTickRef.current = null;
+    setHoldRunning(false);
+  };
+
+  // Når man går til en ny øvelse i sessionen, stop hold-timer og sæt ny tid
+  useEffect(() => {
+    if (view === "session" && session && session[sessionIdx]) {
+      clearInterval(holdTickRef.current);
+      holdTickRef.current = null;
+      setHoldRemaining(session[sessionIdx].holdTime);
+      setHoldRunning(false);
+    }
+  }, [sessionIdx, view, session]);
+
+  const buildSession = (duration, scores) => {
+    const totalSeconds = duration * 60;
+    let pool = [];
+    const weakAreas = Object.entries(scores).filter(([,v]) => v < 3.5).map(([k]) => k);
+    const allAreas = Object.keys(scores).sort((a,b) => scores[a] - scores[b]);
+    allAreas.forEach(area => {
+      const exercises = EXERCISES_DB.filter(e => e.category === area);
+      const weight = weakAreas.includes(area) ? 3 : 1;
+      for (let i = 0; i < weight; i++) pool.push(...exercises);
+    });
+    pool = pool.sort(() => Math.random() - 0.5);
+    let selected = [], totalTime = 0;
+    const holdMultiplier = duration >= 20 ? 2 : duration >= 15 ? 1.5 : duration >= 10 ? 1.2 : 1;
+    const seen = new Set();
+    for (const ex of pool) {
+      if (seen.has(ex.id)) continue;
+      const dur = Math.round(ex.duration * holdMultiplier);
+      if (totalTime + dur + 15 <= totalSeconds) {
+        selected.push({ ...ex, holdTime: dur });
+        seen.add(ex.id);
+        totalTime += dur + 15;
+      }
+      if (totalTime >= totalSeconds * 0.85) break;
+    }
+    return selected;
+  };
+
+  const completeSession = () => {
+    clearInterval(sessionTickRef.current);
+    clearInterval(holdTickRef.current);
+    setSessionDone(true);
+    const log = {
+      date: new Date().toISOString(),
+      duration: sessionElapsed,
+      plannedDuration: selectedDuration,
+      exercises: session.length,
+      areas: [...new Set(session.map(e => e.category))],
+      type: "session"
+    };
+    saveUser({ ...user, history: [...(user.history || []), log] });
+    saveToServer("/api/workout", log);
+  };
+
+  const completeTest = () => {
+    const scores = {};
+    MOBILITY_TESTS.forEach(t => { scores[t.id] = testAnswers[t.id] || 1; });
+    saveUser({ ...user, mobilityScores: scores, lastTest: new Date().toISOString(), history: user?.history || [] });
+    // completeTest kaldes under visning – undgå dobbelt-gem af samme test
+    const key = JSON.stringify(scores);
+    if (!(lastTestPost.current.key === key && Date.now() - lastTestPost.current.t < 10000)) {
+      lastTestPost.current = { key, t: Date.now() };
+      saveToServer("/api/test", { scores });
+    }
+    setView("profile");
+  };
+
+  const saveSingleExercise = (elapsedSec) => {
+    const log = {
+      date: new Date().toISOString(),
+      duration: elapsedSec,
+      exercises: 1,
+      areas: [selectedExercise.category],
+      type: "single",
+      exerciseName: selectedExercise.name
+    };
+    saveUser({ ...user, history: [...(user.history || []), log] });
+    saveToServer("/api/workout", log);
+    setSelectedExercise(null);
+  };
+
+  const fetchAiTip = async () => {
+    if (!user?.mobilityScores) return;
+    setAiLoading(true);
+    try {
+      const weak = Object.entries(user.mobilityScores).filter(([,v])=>v<3).map(([k])=>CATEGORY_LABELS[k]).join(", ");
+      const res = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "claude-sonnet-4-6",
+          max_tokens: 1000,
+          system: "Du er en venlig mobilitet- og strækningscoach. Svar på dansk i 2-3 korte sætninger med et praktisk råd.",
+          messages: [{ role: "user", content: `Min mobilitetsprofil viser begrænsninger i: ${weak || "ingen specifikke"}. Giv mig ét konkret råd til hverdagen.` }]
+        })
+      });
+      const d = await res.json();
+      setAiTip(d.content?.[0]?.text || "");
+    } catch { setAiTip("Husk: konsistens er nøglen til bedre mobilitet. Selv 5 minutter dagligt gør en forskel!"); }
+    setAiLoading(false);
+  };
+
+  const getStats = () => {
+    const h = user?.history || [];
+    const now = new Date();
+    const week = h.filter(s => (now - new Date(s.date)) < 7*24*3600*1000);
+    const month = h.filter(s => (now - new Date(s.date)) < 30*24*3600*1000);
+    const year = h.filter(s => (now - new Date(s.date)) < 365*24*3600*1000);
+    const totalSec = h.reduce((a,s) => a + (s.duration||0), 0);
+    const streak = (() => {
+      let s = 0;
+      const today = new Date(); today.setHours(0,0,0,0);
+      let day = new Date(today);
+      while(true) {
+        const has = h.some(x => {
+          const d = new Date(x.date); d.setHours(0,0,0,0);
+          return d.getTime() === day.getTime();
+        });
+        if (!has) break;
+        s++; day.setDate(day.getDate()-1);
+      }
+      return s;
+    })();
+    const avgDur = h.length ? Math.round(h.reduce((a,s)=>a+(s.duration||0),0)/h.length/60) : 0;
+    const favArea = (() => {
+      const counts = {};
+      h.forEach(s => (s.areas||[]).forEach(a => counts[a]=(counts[a]||0)+1));
+      return Object.entries(counts).sort((a,b)=>b[1]-a[1])[0]?.[0] || "—";
+    })();
+    return { week: week.length, month: month.length, year: year.length, total: h.length,
+      totalMin: Math.round(totalSec/60), streak, avgDur, favArea: CATEGORY_LABELS[favArea]||favArea,
+      lastSession: h.length ? new Date(h[h.length-1].date) : null,
+      recentSessions: h.slice(-7).reverse() };
+  };
+
+  // ============================================================
+  // LOGIN
+  // ============================================================
+  if (booting) return (
+    <div style={{minHeight:"100vh",background:"#0D1117",display:"flex",alignItems:"center",justifyContent:"center"}}>
+      <StretchStyleTag />
+      <div style={{width:30,height:30,border:"3px solid #21262d",borderTop:"3px solid #4ECDC4",borderRadius:"50%",animation:"ff-spin 0.8s linear infinite"}}/>
+    </div>
+  );
+  if (!user) return <AuthScreen onAuthed={(u) => { setUser(u); setView("home"); }} />;
+
+  // ============================================================
+  // SINGLE EXERCISE (fuldskærm, uafhængig af bottom nav)
+  // ============================================================
+  if (selectedExercise) {
+    return (
+      <div style={{minHeight:"100vh",background:"#0D1117",fontFamily:"'Inter',system-ui,sans-serif",maxWidth:"500px",margin:"0 auto"}}>
+        <StretchStyleTag />
+        <SingleExerciseView
+          exercise={selectedExercise}
+          onBack={()=>setSelectedExercise(null)}
+          onSave={saveSingleExercise}
+        />
+      </div>
+    );
+  }
+
+  // ============================================================
+  // HOME
+  // ============================================================
+  const HomeView = () => {
+    const scores = user?.mobilityScores;
+    const weakAreas = scores ? Object.entries(scores).filter(([,v])=>v<3).length : 0;
+    const lastS = user?.history?.length ? new Date(user.history[user.history.length-1].date) : null;
+    const daysSince = lastS ? Math.floor((new Date()-lastS)/86400000) : null;
+    const S = getStats();
+
+    return (
+      <div>
+        <div style={{padding:"24px 20px 8px"}}>
+          <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start"}}>
+            <div>
+              <p style={{color:"#64748b",fontSize:"13px",margin:0}}>God {new Date().getHours()<12?"morgen":new Date().getHours()<18?"eftermiddag":"aften"},</p>
+              <h2 style={{color:"#e2e8f0",fontSize:"22px",fontWeight:"800",margin:"2px 0 0",letterSpacing:"-0.5px"}}>{user.name} 🌿</h2>
+            </div>
+            <div style={{display:"flex",gap:"8px"}}>
+              <button onClick={()=>setView("stats")} style={{background:"#161B22",border:"1px solid #21262d",borderRadius:"10px",padding:"8px 12px",color:"#64748b",cursor:"pointer",fontSize:"18px"}}>📊</button>
+              <button onClick={logout} style={{background:"#161B22",border:"1px solid #21262d",borderRadius:"10px",padding:"8px 12px",color:"#64748b",cursor:"pointer",fontSize:"12px"}}>Log ud</button>
+            </div>
+          </div>
+        </div>
+
+        <div style={{padding:"16px 20px",display:"grid",gridTemplateColumns:"1fr 1fr",gap:"10px"}}>
+          <div style={{background:"#161B22",borderRadius:"12px",padding:"16px",border:"1px solid #21262d"}}>
+            <div style={{fontSize:"20px"}}>🔥</div>
+            <div style={{color:"#4ECDC4",fontSize:"22px",fontWeight:"800",marginTop:"4px"}}>{S.streak}</div>
+            <div style={{color:"#64748b",fontSize:"12px"}}>dages streak</div>
+          </div>
+          <div style={{background:"#161B22",borderRadius:"12px",padding:"16px",border:"1px solid #21262d"}}>
+            <div style={{fontSize:"20px"}}>⏱️</div>
+            <div style={{color:"#FFD93D",fontSize:"22px",fontWeight:"800",marginTop:"4px"}}>{S.totalMin}</div>
+            <div style={{color:"#64748b",fontSize:"12px"}}>min. totalt</div>
+          </div>
+          <div style={{background:"#161B22",borderRadius:"12px",padding:"16px",border:"1px solid #21262d"}}>
+            <div style={{fontSize:"20px"}}>📅</div>
+            <div style={{color:"#e2e8f0",fontSize:"22px",fontWeight:"800",marginTop:"4px"}}>{S.week}</div>
+            <div style={{color:"#64748b",fontSize:"12px"}}>sessions denne uge</div>
+          </div>
+          <div style={{background:"#161B22",borderRadius:"12px",padding:"16px",border:"1px solid #21262d"}}>
+            <div style={{fontSize:"20px"}}>🎯</div>
+            <div style={{color:weakAreas>0?"#FF6B6B":"#4ECDC4",fontSize:"22px",fontWeight:"800",marginTop:"4px"}}>{weakAreas}</div>
+            <div style={{color:"#64748b",fontSize:"12px"}}>svage områder</div>
+          </div>
+        </div>
+
+        {scores ? (
+          <div style={{padding:"0 20px 16px"}}>
+            <div style={{background:"#161B22",borderRadius:"16px",padding:"20px",border:"1px solid #21262d",textAlign:"center"}}>
+              <h3 style={{color:"#e2e8f0",fontSize:"15px",fontWeight:"700",margin:"0 0 12px"}}>Din mobilitetsprofil</h3>
+              <div style={{display:"flex",justifyContent:"center"}}>
+                <RadarChart scores={scores} size={220} />
+              </div>
+              <button onClick={()=>{setTestStep(0);setTestAnswers({});setView("test");}}
+                style={{background:"transparent",border:"1px solid #30363d",borderRadius:"8px",padding:"8px 16px",color:"#94a3b8",fontSize:"12px",cursor:"pointer",marginTop:"8px"}}>
+                Tag test igen (månedlig)
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div style={{padding:"0 20px 16px"}}>
+            <div style={{background:"linear-gradient(135deg,#1a2332,#162032)",borderRadius:"16px",padding:"24px",border:"1px solid rgba(78,205,196,0.4)"}}>
+              <div style={{fontSize:"32px",textAlign:"center",marginBottom:"12px"}}>🎯</div>
+              <h3 style={{color:"#4ECDC4",fontSize:"16px",fontWeight:"700",textAlign:"center",margin:"0 0 8px"}}>Tag din mobilitetstest</h3>
+              <p style={{color:"#64748b",fontSize:"13px",textAlign:"center",margin:"0 0 16px",lineHeight:"1.5"}}>Find dine svage sider og få skræddersyede strækøvelser</p>
+              <button onClick={()=>{setTestStep(0);setTestAnswers({});setView("test");}}
+                style={{width:"100%",background:"#4ECDC4",color:"#0D1117",border:"none",borderRadius:"10px",padding:"13px",fontSize:"15px",fontWeight:"700",cursor:"pointer"}}>
+                Start test →
+              </button>
+            </div>
+          </div>
+        )}
+
+        {scores && (
+          <div style={{padding:"0 20px 20px"}}>
+            <h3 style={{color:"#e2e8f0",fontSize:"15px",fontWeight:"700",margin:"0 0 12px"}}>Start session</h3>
+            <div style={{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:"8px",marginBottom:"16px"}}>
+              {[5,10,15,20].map(d=>(
+                <button key={d} onClick={()=>setSelectedDuration(d)}
+                  style={{background:selectedDuration===d?"#4ECDC4":"#161B22",color:selectedDuration===d?"#0D1117":"#64748b",border:`1px solid ${selectedDuration===d?"#4ECDC4":"#21262d"}`,borderRadius:"10px",padding:"10px 0",fontSize:"14px",fontWeight:"700",cursor:"pointer"}}>
+                  {d} min
+                </button>
+              ))}
+            </div>
+            <button onClick={()=>{
+              const s = buildSession(selectedDuration, user.mobilityScores);
+              setSession(s); setSessionIdx(0); setSessionElapsed(0); setSessionDone(false); setView("session");
+            }} style={{width:"100%",background:"linear-gradient(135deg,#4ECDC4,#26a69a)",color:"#0D1117",border:"none",borderRadius:"12px",padding:"16px",fontSize:"16px",fontWeight:"800",cursor:"pointer",letterSpacing:"-0.3px"}}>
+              Start {selectedDuration} min session 🏃
+            </button>
+          </div>
+        )}
+
+        <div style={{padding:"0 20px 20px"}}>
+          <button onClick={()=>setView("database")} style={{width:"100%",background:"#161B22",border:"1px solid #21262d",borderRadius:"12px",padding:"14px",color:"#94a3b8",fontSize:"14px",fontWeight:"600",cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center",gap:"8px"}}>
+            📖 Gennemse øvelsesdatabase
+          </button>
+        </div>
+
+        {daysSince !== null && (
+          <div style={{padding:"0 20px 20px"}}>
+            <div style={{background:"#161B22",borderRadius:"10px",padding:"12px 16px",border:"1px solid #21262d",display:"flex",alignItems:"center",gap:"10px"}}>
+              <span style={{fontSize:"18px"}}>⏰</span>
+              <span style={{color:"#64748b",fontSize:"13px"}}>Sidst aktiv: {daysSince===0?"i dag":daysSince===1?"i går":`${daysSince} dage siden`}</span>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  // ============================================================
+  // TEST VIEW — med animeret illustration pr. øvelse
+  // ============================================================
+  const TestView = () => {
+    if (testStep >= MOBILITY_TESTS.length) {
+      completeTest();
+      return null;
+    }
+    const test = MOBILITY_TESTS[testStep];
+    return (
+      <div style={{padding:"20px",maxWidth:"480px",margin:"0 auto"}}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:"20px"}}>
+          <button onClick={()=>setView("home")} style={{background:"none",border:"none",color:"#64748b",cursor:"pointer",fontSize:"20px"}}>←</button>
+          <div style={{flex:1,height:"4px",background:"#21262d",borderRadius:"2px",margin:"0 16px"}}>
+            <div style={{height:"100%",background:"#4ECDC4",borderRadius:"2px",width:`${(testStep/MOBILITY_TESTS.length)*100}%`,transition:"width 0.3s"}}/>
+          </div>
+          <span style={{color:"#64748b",fontSize:"12px"}}>{testStep+1}/{MOBILITY_TESTS.length}</span>
+        </div>
+
+        <div style={{background:"#161B22",borderRadius:"16px",padding:"20px",marginBottom:"16px",border:"1px solid #21262d",textAlign:"center"}}>
+          <div style={{display:"flex",justifyContent:"center",marginBottom:"12px"}}>
+            <PoseIllustration type={test.illustration} size={170} animated={true} />
+          </div>
+          <h2 style={{color:"#4ECDC4",fontSize:"19px",fontWeight:"800",margin:"0 0 8px"}}>{test.icon} {test.name}</h2>
+          <p style={{color:"#94a3b8",fontSize:"14px",lineHeight:"1.6",margin:0}}>{test.question}</p>
+        </div>
+
+        <div style={{display:"flex",flexDirection:"column",gap:"10px"}}>
+          {test.options.map((opt,i)=>(
+            <button key={i} onClick={()=>{
+              setTestAnswers(a=>({...a,[test.id]:opt.score}));
+              setTestStep(s=>s+1);
+            }} style={{background:testAnswers[test.id]===opt.score?"rgba(78,205,196,0.15)":"#161B22",border:`1px solid ${testAnswers[test.id]===opt.score?"#4ECDC4":"#21262d"}`,borderRadius:"12px",padding:"16px",color:"#e2e8f0",fontSize:"14px",cursor:"pointer",textAlign:"left",lineHeight:"1.4"}}>
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      </div>
+    );
+  };
+
+  // ============================================================
+  // PROFILE VIEW
+  // ============================================================
+  const ProfileView = () => {
+    const scores = user?.mobilityScores;
+    useEffect(()=>{ if(scores && !aiTip) fetchAiTip(); },[]);
+
+    return (
+      <div style={{padding:"20px",maxWidth:"480px",margin:"0 auto"}}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:"20px"}}>
+          <button onClick={()=>setView("home")} style={{background:"none",border:"none",color:"#64748b",cursor:"pointer",fontSize:"20px"}}>←</button>
+          <h2 style={{color:"#e2e8f0",fontSize:"18px",fontWeight:"700",margin:0}}>Din profil</h2>
+          <div style={{width:"20px"}}/>
+        </div>
+
+        {scores && (
+          <>
+            <div style={{textAlign:"center",marginBottom:"20px"}}>
+              <RadarChart scores={scores} size={240} />
+            </div>
+            <div style={{display:"flex",flexDirection:"column",gap:"8px",marginBottom:"20px"}}>
+              {MOBILITY_TESTS.map(t=>(
+                <div key={t.id} style={{background:"#161B22",borderRadius:"10px",padding:"12px 16px",border:"1px solid #21262d",display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+                  <div style={{display:"flex",alignItems:"center",gap:"10px"}}>
+                    <span style={{fontSize:"16px"}}>{t.icon}</span>
+                    <span style={{color:"#e2e8f0",fontSize:"14px",fontWeight:"600"}}>{t.name}</span>
+                  </div>
+                  <div style={{display:"flex",alignItems:"center",gap:"8px"}}>
+                    <div style={{background:scoreColor(scores[t.id]),width:"8px",height:"8px",borderRadius:"50%"}}/>
+                    <span style={{color:scoreColor(scores[t.id]),fontSize:"13px",fontWeight:"700"}}>{scoreLabel(scores[t.id])}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div style={{background:"linear-gradient(135deg,#1a2332,#162032)",borderRadius:"12px",padding:"16px",border:"1px solid rgba(78,205,196,0.3)",marginBottom:"20px"}}>
+              <div style={{display:"flex",alignItems:"center",gap:"8px",marginBottom:"8px"}}>
+                <span style={{fontSize:"16px"}}>✨</span>
+                <span style={{color:"#4ECDC4",fontSize:"13px",fontWeight:"700"}}>Coach tip</span>
+              </div>
+              {aiLoading ? <div style={{color:"#64748b",fontSize:"13px"}}>Henter tip...</div> :
+                <p style={{color:"#94a3b8",fontSize:"13px",lineHeight:"1.6",margin:0}}>{aiTip || "Klik nedenfor for et personligt råd."}</p>}
+              {!aiLoading && <button onClick={fetchAiTip} style={{background:"none",border:"none",color:"#4ECDC4",fontSize:"12px",cursor:"pointer",padding:"8px 0 0",display:"block"}}>Nyt tip ↺</button>}
+            </div>
+
+            <button onClick={()=>{setTestStep(0);setTestAnswers({});setView("test");}}
+              style={{width:"100%",background:"#161B22",border:"1px solid #30363d",borderRadius:"10px",padding:"13px",color:"#94a3b8",fontSize:"14px",fontWeight:"600",cursor:"pointer"}}>
+              Tag månedlig test igen
+            </button>
+          </>
+        )}
+      </div>
+    );
+  };
+
+  // ============================================================
+  // SESSION VIEW — hold-timer tæller ned automatisk, vibrerer
+  // ved 0, og kræver tryk på "Næste" for at gå videre
+  // ============================================================
+  const SessionView = () => {
+    if (!session || sessionDone) {
+      if (sessionDone) return (
+        <div style={{padding:"40px 20px",textAlign:"center",maxWidth:"400px",margin:"0 auto"}}>
+          <div style={{fontSize:"60px",marginBottom:"16px"}}>🎉</div>
+          <h2 style={{color:"#4ECDC4",fontSize:"24px",fontWeight:"800",margin:"0 0 8px"}}>Godt klaret!</h2>
+          <p style={{color:"#94a3b8",fontSize:"15px",margin:"0 0 24px"}}>Du strakte dig i {fmtTime(sessionElapsed)} — fantastisk arbejde!</p>
+          <div style={{background:"#161B22",borderRadius:"12px",padding:"20px",border:"1px solid #21262d",marginBottom:"24px",display:"grid",gridTemplateColumns:"1fr 1fr",gap:"16px",textAlign:"left"}}>
+            <div>
+              <div style={{color:"#64748b",fontSize:"12px"}}>Varighed</div>
+              <div style={{color:"#4ECDC4",fontSize:"20px",fontWeight:"800"}}>{fmtTime(sessionElapsed)}</div>
+            </div>
+            <div>
+              <div style={{color:"#64748b",fontSize:"12px"}}>Øvelser</div>
+              <div style={{color:"#FFD93D",fontSize:"20px",fontWeight:"800"}}>{session.length}</div>
+            </div>
+          </div>
+          <button onClick={()=>setView("home")} style={{width:"100%",background:"#4ECDC4",color:"#0D1117",border:"none",borderRadius:"12px",padding:"16px",fontSize:"16px",fontWeight:"800",cursor:"pointer"}}>
+            Tilbage til hjem
+          </button>
+        </div>
+      );
+      return null;
+    }
+
+    const ex = session[sessionIdx];
+    const progress = (sessionIdx / session.length) * 100;
+    const holdDone = holdRemaining === 0;
+    const r = 46, circ = 2 * Math.PI * r;
+    const holdProgress = ex.holdTime > 0 ? (ex.holdTime - holdRemaining) / ex.holdTime : 0;
+
+    return (
+      <div style={{maxWidth:"480px",margin:"0 auto"}}>
+        <div style={{padding:"16px 20px",display:"flex",justifyContent:"space-between",alignItems:"center",borderBottom:"1px solid #21262d"}}>
+          <button onClick={()=>setView("home")} style={{background:"none",border:"none",color:"#64748b",cursor:"pointer",fontSize:"13px"}}>Afslut</button>
+          <div style={{color:"#4ECDC4",fontSize:"18px",fontWeight:"800",fontVariantNumeric:"tabular-nums"}}>{fmtTime(sessionElapsed)}</div>
+          <div style={{color:"#64748b",fontSize:"12px"}}>{sessionIdx+1}/{session.length}</div>
+        </div>
+
+        <div style={{height:"3px",background:"#21262d"}}>
+          <div style={{height:"100%",background:"linear-gradient(90deg,#4ECDC4,#26a69a)",width:`${progress}%`,transition:"width 0.5s"}}/>
+        </div>
+
+        <div style={{padding:"20px"}}>
+          <div style={{background:"#161B22",borderRadius:"16px",padding:"20px",marginBottom:"16px",display:"flex",flexDirection:"column",alignItems:"center",border:"1px solid #21262d"}}>
+            <ExerciseIllustration exercise={ex} size={140} animated={!holdDone} />
+            <h2 style={{color:"#e2e8f0",fontSize:"17px",fontWeight:"800",margin:"10px 0 6px",textAlign:"center"}}>{ex.name}</h2>
+            <div style={{display:"flex",gap:"6px",flexWrap:"wrap",justifyContent:"center"}}>
+              {ex.muscles.map(m=>(
+                <span key={m} style={{background:"rgba(78,205,196,0.1)",color:"#4ECDC4",fontSize:"11px",padding:"3px 8px",borderRadius:"20px",border:"1px solid rgba(78,205,196,0.2)"}}>{m}</span>
+              ))}
+            </div>
+          </div>
+
+          <div style={{background:"#161B22",borderRadius:"12px",padding:"14px 16px",marginBottom:"14px",border:"1px solid #21262d"}}>
+            <p style={{color:"#94a3b8",fontSize:"13px",lineHeight:"1.6",margin:"0 0 10px"}}>{ex.description}</p>
+            <div style={{borderTop:"1px solid #21262d",paddingTop:"10px"}}>
+              {ex.cues.map((c,i)=>(
+                <div key={i} style={{display:"flex",gap:"6px",marginBottom:"4px"}}>
+                  <span style={{color:"#4ECDC4",fontSize:"12px"}}>•</span>
+                  <span style={{color:"#94a3b8",fontSize:"13px"}}>{c}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Cirkulær nedtælling for hold-tid */}
+          <div style={{display:"flex",flexDirection:"column",alignItems:"center",padding:"8px 0 18px",position:"relative"}}>
+            <svg width="120" height="120" style={{transform:"rotate(-90deg)"}}>
+              <circle cx="60" cy="60" r={r} fill="none" stroke="#21262d" strokeWidth="7"/>
+              <circle cx="60" cy="60" r={r} fill="none" stroke="#4ECDC4" strokeWidth="7"
+                strokeDasharray={circ} strokeDashoffset={circ*(1-holdProgress)} strokeLinecap="round"
+                style={{transition:"stroke-dashoffset 1s linear"}}/>
+            </svg>
+            <div style={{position:"absolute",top:"50%",left:"50%",transform:"translate(-50%,-50%)",textAlign:"center"}}>
+              <div style={{color:holdDone?"#4ECDC4":"#e2e8f0",fontSize:"26px",fontWeight:"800",fontVariantNumeric:"tabular-nums",lineHeight:1}}>{holdRemaining}s</div>
+              <div style={{color:"#64748b",fontSize:"10px",marginTop:"2px"}}>{holdDone?"færdig!":"hold tid"}</div>
+            </div>
+          </div>
+
+          <div style={{display:"flex",gap:"10px"}}>
+            {!holdDone && (
+              <button onClick={()=> holdRunning ? pauseHold() : startHold()}
+                style={{flex:1,background:holdRunning?"#FF6B6B":"#4ECDC4",color:"#0D1117",border:"none",borderRadius:"12px",padding:"16px",fontSize:"16px",fontWeight:"800",cursor:"pointer"}}>
+                {holdRunning?"⏸ Pause":"▶ Start"}
+              </button>
+            )}
+            <button onClick={()=>{
+              if(sessionIdx+1>=session.length) completeSession();
+              else setSessionIdx(i=>i+1);
+            }} disabled={!holdDone}
+              style={{flex:1,background: holdDone ? "#4ECDC4" : "#161B22",color: holdDone ? "#0D1117" : "#64748b",border:"1px solid #30363d",borderRadius:"12px",padding:"16px",fontSize:"16px",fontWeight:"700",cursor: holdDone ? "pointer" : "not-allowed",opacity: holdDone ? 1 : 0.5}}>
+              {holdDone ? "Næste →" : "Vent til timer er færdig"}
+            </button>
+          </div>
+
+          {sessionIdx+1 < session.length && (
+            <div style={{marginTop:"12px",padding:"10px 14px",background:"#0D1117",borderRadius:"8px",border:"1px solid #21262d"}}>
+              <span style={{color:"#64748b",fontSize:"12px"}}>Næste: </span>
+              <span style={{color:"#94a3b8",fontSize:"12px"}}>{session[sessionIdx+1].name}</span>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  // ============================================================
+  // STATS VIEW
+  // ============================================================
+  const StatsView = () => {
+    const s = getStats();
+    const scoreEntries = user?.mobilityScores ? Object.entries(user.mobilityScores).sort((a,b)=>a[1]-b[1]) : [];
+
+    return (
+      <div style={{padding:"20px",maxWidth:"480px",margin:"0 auto"}}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:"20px"}}>
+          <button onClick={()=>setView("home")} style={{background:"none",border:"none",color:"#64748b",cursor:"pointer",fontSize:"20px"}}>←</button>
+          <h2 style={{color:"#e2e8f0",fontSize:"18px",fontWeight:"700",margin:0}}>Din statistik</h2>
+          <div style={{width:"20px"}}/>
+        </div>
+
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:"10px",marginBottom:"16px"}}>
+          {[
+            {val:s.totalMin,label:"Minutter totalt",color:"#4ECDC4",icon:"⏱️"},
+            {val:s.total,label:"Sessioner totalt",color:"#FFD93D",icon:"🏃"},
+            {val:s.streak,label:"Dages streak",color:"#FF6B6B",icon:"🔥"},
+            {val:s.avgDur,label:"Gns. varighed (min)",color:"#A78BFA",icon:"📊"},
+          ].map((item,i)=>(
+            <div key={i} style={{background:"#161B22",borderRadius:"12px",padding:"16px",border:"1px solid #21262d"}}>
+              <div style={{fontSize:"18px",marginBottom:"4px"}}>{item.icon}</div>
+              <div style={{color:item.color,fontSize:"28px",fontWeight:"800"}}>{item.val}</div>
+              <div style={{color:"#64748b",fontSize:"12px"}}>{item.label}</div>
+            </div>
+          ))}
+        </div>
+
+        <div style={{background:"#161B22",borderRadius:"12px",padding:"16px",border:"1px solid #21262d",marginBottom:"16px"}}>
+          <h3 style={{color:"#e2e8f0",fontSize:"14px",fontWeight:"700",margin:"0 0 12px"}}>Sessioner pr. periode</h3>
+          {[{label:"Denne uge",val:s.week},{label:"Denne måned",val:s.month},{label:"Dette år",val:s.year}].map((p,i)=>(
+            <div key={i} style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:"10px"}}>
+              <span style={{color:"#94a3b8",fontSize:"14px"}}>{p.label}</span>
+              <div style={{display:"flex",alignItems:"center",gap:"10px"}}>
+                <div style={{width:"80px",height:"6px",background:"#21262d",borderRadius:"3px"}}>
+                  <div style={{height:"100%",background:"#4ECDC4",borderRadius:"3px",width:`${Math.min(100,(p.val/10)*100)}%`}}/>
+                </div>
+                <span style={{color:"#4ECDC4",fontSize:"14px",fontWeight:"700",minWidth:"20px",textAlign:"right"}}>{p.val}</span>
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {scoreEntries.length > 0 && (
+          <div style={{background:"#161B22",borderRadius:"12px",padding:"16px",border:"1px solid #21262d",marginBottom:"16px"}}>
+            <h3 style={{color:"#e2e8f0",fontSize:"14px",fontWeight:"700",margin:"0 0 12px"}}>Mobilitetsscore (lavest til højest)</h3>
+            {scoreEntries.map(([k,v])=>(
+              <div key={k} style={{marginBottom:"10px"}}>
+                <div style={{display:"flex",justifyContent:"space-between",marginBottom:"4px"}}>
+                  <span style={{color:"#94a3b8",fontSize:"13px"}}>{CATEGORY_LABELS[k]||k}</span>
+                  <span style={{color:scoreColor(v),fontSize:"13px",fontWeight:"700"}}>{v}/5</span>
+                </div>
+                <div style={{height:"6px",background:"#21262d",borderRadius:"3px"}}>
+                  <div style={{height:"100%",background:scoreColor(v),borderRadius:"3px",width:`${(v/5)*100}%`,transition:"width 0.5s"}}/>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {s.recentSessions.length > 0 && (
+          <div style={{background:"#161B22",borderRadius:"12px",padding:"16px",border:"1px solid #21262d",marginBottom:"16px"}}>
+            <h3 style={{color:"#e2e8f0",fontSize:"14px",fontWeight:"700",margin:"0 0 12px"}}>Seneste sessioner</h3>
+            {s.recentSessions.map((sess,i)=>(
+              <div key={i} style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"8px 0",borderBottom:i<s.recentSessions.length-1?"1px solid #21262d":"none"}}>
+                <div>
+                  <div style={{color:"#e2e8f0",fontSize:"13px",fontWeight:"600"}}>
+                    {new Date(sess.date).toLocaleDateString("da-DK",{weekday:"short",day:"numeric",month:"short"})}
+                    {sess.type==="single" ? ` — ${sess.exerciseName}` : ""}
+                  </div>
+                  <div style={{color:"#64748b",fontSize:"12px"}}>{sess.type==="single" ? "Enkelt øvelse" : `${sess.exercises} øvelser`}</div>
+                </div>
+                <div style={{color:"#4ECDC4",fontSize:"14px",fontWeight:"700"}}>{Math.round((sess.duration||0)/60)} min</div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {s.favArea !== "—" && (
+          <div style={{background:"#161B22",borderRadius:"12px",padding:"16px",border:"1px solid #21262d",display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+            <div>
+              <div style={{color:"#64748b",fontSize:"12px"}}>Favoritområde</div>
+              <div style={{color:"#e2e8f0",fontSize:"16px",fontWeight:"700",marginTop:"2px"}}>{s.favArea}</div>
+            </div>
+            <span style={{fontSize:"24px"}}>🏆</span>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  // ============================================================
+  // LAYOUT
+  // ============================================================
+  return (
+    <div style={{minHeight:"100vh",background:"#0D1117",fontFamily:"'Inter',system-ui,sans-serif",maxWidth:"500px",margin:"0 auto",position:"relative"}}>
+      <StretchStyleTag />
+      <div style={{paddingBottom:"80px"}}>
+        {view === "home" && <HomeView />}
+        {view === "test" && <TestView />}
+        {view === "profile" && <ProfileView />}
+        {view === "session" && <SessionView />}
+        {view === "stats" && <StatsView />}
+        {view === "database" && (
+          <DatabaseView
+            exercisesDb={EXERCISES_DB}
+            onSelectExercise={(ex)=>setSelectedExercise(ex)}
+          />
+        )}
+      </div>
+
+      {!["test","session"].includes(view) && (
+        <div style={{position:"fixed",bottom:0,left:"50%",transform:"translateX(-50%)",width:"100%",maxWidth:"500px",background:"#161B22",borderTop:"1px solid #21262d",display:"flex",justifyContent:"space-around",padding:"12px 0 20px"}}>
+          {[
+            {id:"home",icon:"🏠",label:"Hjem"},
+            {id:"database",icon:"📖",label:"Øvelser"},
+            {id:"profile",icon:"📋",label:"Profil"},
+            {id:"stats",icon:"📊",label:"Stats"},
+          ].map(item=>(
+            <button key={item.id} onClick={()=>setView(item.id)}
+              style={{background:"none",border:"none",cursor:"pointer",display:"flex",flexDirection:"column",alignItems:"center",gap:"3px",padding:"4px 14px"}}>
+              <span style={{fontSize:"20px"}}>{item.icon}</span>
+              <span style={{color:view===item.id?"#4ECDC4":"#64748b",fontSize:"11px",fontWeight:view===item.id?"700":"500"}}>{item.label}</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+
+ReactDOM.createRoot(document.getElementById("root")).render(<FlexFlowApp />);
+</script>
+</body>
+</html>

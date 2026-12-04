@@ -1,0 +1,9 @@
+{
+  "name": "flexflow",
+  "private": true,
+  "version": "1.0.0",
+  "description": "FlexFlow - personlig mobilitets- og udstrækningsapp",
+  "dependencies": {
+    "@netlify/database": "latest"
+  }
+}
