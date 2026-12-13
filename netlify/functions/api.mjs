@@ -4,6 +4,7 @@ import { scryptSync, randomBytes, timingSafeEqual, createHash } from "node:crypt
 export const config = { path: "/api/*" };
 
 const TEST_KEYS = ["hip_flexors", "hamstrings", "hip_rotators", "thoracic", "shoulders", "ankles", "squat_mobility", "lower_back"];
+const EQUIPMENT_KEYS = ["roller", "ball", "band", "stick", "barbell", "wall", "box", "rack", "plate", "medicine_ball", "massage_gun"];
 const TOKEN_MAX_AGE_MS = 180 * 24 * 3600 * 1000; // log ind igen efter ca. 6 måneder
 
 const json = (data, status = 200) =>
@@ -66,7 +67,7 @@ async function currentUser(req, s) {
 async function mutate(store, key, change) {
   for (let i = 0; i < 4; i++) {
     const cur = await store.getWithMetadata(key, { type: "json" });
-    const next = change(cur ? cur.data : { tests: [], workouts: [] });
+    const next = change(cur ? cur.data : { tests: [], workouts: [], links: {}, prefs: {} });
     const res = await store.setJSON(key, next, cur ? { onlyIfMatch: cur.etag } : { onlyIfNew: true });
     if (res.modified) return next;
   }
@@ -128,7 +129,13 @@ export default async (req) => {
     // ---------- Hent alle brugerens data ----------
     if (method === "GET" && path === "/api/data") {
       const data = (await s.userdata.get(user.key, { type: "json" })) || { tests: [], workouts: [] };
-      return json({ user: { name: user.name, email: user.email }, tests: data.tests, workouts: data.workouts });
+      return json({
+        user: { name: user.name, email: user.email },
+        tests: data.tests || [],
+        workouts: data.workouts || [],
+        links: data.links || {},
+        prefs: data.prefs || {},
+      });
     }
 
     // ---------- Gem månedlig mobilitetstest ----------
@@ -163,6 +170,29 @@ export default async (req) => {
         ],
       }));
       return json({ ok: true }, 201);
+    }
+
+    // ---------- Eget billede-/video-link til en øvelse (tomt link = fjern) ----------
+    if (method === "POST" && path === "/api/link") {
+      const id = clampInt(body.exerciseId, 1, 5000);
+      const url = String(body.url || "").trim();
+      if (id === null) return json({ error: "Ugyldig øvelse." }, 400);
+      if (url && !/^https?:\/\/\S{3,590}$/i.test(url)) return json({ error: "Linket skal starte med http:// eller https://" }, 400);
+      await mutate(s.userdata, user.key, (d) => {
+        const links = { ...(d.links || {}) };
+        if (url) links[id] = url; else delete links[id];
+        return { ...d, links };
+      });
+      return json({ ok: true });
+    }
+
+    // ---------- Valgt udstyr ----------
+    if (method === "POST" && path === "/api/prefs") {
+      const equipment = Array.isArray(body.equipment)
+        ? [...new Set(body.equipment.map(String).filter((k) => EQUIPMENT_KEYS.includes(k)))]
+        : [];
+      await mutate(s.userdata, user.key, (d) => ({ ...d, prefs: { ...(d.prefs || {}), equipment } }));
+      return json({ ok: true });
     }
 
     return json({ error: "Ikke fundet." }, 404);
