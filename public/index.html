@@ -227,49 +227,15 @@ function PoseIllustration({ type, size = 180, animated = true }) {
 // FALLBACK — vises hvis API fejler eller inden SVG er klar
 // Tydelig, farverig infografik-stil (ikke stickfigure)
 // ─────────────────────────────────────────────────────────────
-function FallbackIllustration({ exercise, size = 180, animated = true }) {
-  const cat = exercise?.category || "default";
-  const glowStyle = animated ? { animation:"ff-glow 2s ease-in-out infinite" } : {};
-  const arrowStyle = animated ? { animation:"ff-march 0.8s linear infinite" } : {};
-
-  const configs = {
-    hip_flexors:   { icon:"🦵", color:"#f97316", label:"Hofte fremad", bodyPart:"HOFTE-\nBØJER" },
-    hamstrings:    { icon:"🏃", color:"#ef4444", label:"Fold fremad",   bodyPart:"BAG-\nLÅR" },
-    hip_rotators:  { icon:"🔄", color:"#a855f7", label:"90/90 position",bodyPart:"HOFTE-\nROT." },
-    thoracic:      { icon:"🔙", color:"#3b82f6", label:"Roter bryst",   bodyPart:"ØVRE\nRYG" },
-    shoulders:     { icon:"💪", color:"#06b6d4", label:"Arme op",       bodyPart:"SKUL-\nDER" },
-    ankles:        { icon:"🦶", color:"#10b981", label:"Knæ frem",      bodyPart:"ANKEL" },
-    squat_mobility:{ icon:"🏋️", color:"#f59e0b", label:"Dybt squat",   bodyPart:"SQUAT\nMOB." },
-    lower_back:    { icon:"🌊", color:"#6366f1", label:"Knæ til bryst", bodyPart:"LÆNDE" },
-    adductors:     { icon:"🤸", color:"#ec4899", label:"Butterfly",     bodyPart:"LYSKE" },
-    quadriceps:    { icon:"🦿", color:"#f97316", label:"Quad stræk",    bodyPart:"FOR-\nLÅR" },
-    neck:          { icon:"🦒", color:"#14b8a6", label:"Nakke tilt",    bodyPart:"NAKKE" },
-    lats:          { icon:"🌿", color:"#22c55e", label:"Lat stræk",     bodyPart:"LATS" },
-    glutes:        { icon:"🍑", color:"#f43f5e", label:"Bridge",        bodyPart:"BALDE" },
-    chest:         { icon:"🫀", color:"#ef4444", label:"Bryst åbner",   bodyPart:"BRYST" },
-    wrists:        { icon:"🤲", color:"#8b5cf6", label:"Håndled bøj",   bodyPart:"HÅND-\nLED" },
-  };
-  const cfg = configs[cat] || { icon:"✨", color:"#4ECDC4", label:"Stræk", bodyPart:"MUS-\nKEL" };
-
+function FallbackIllustration({ exercise, size = 180 }) {
+  const label = (exercise && exercise.muscles && exercise.muscles[0]) || (exercise && exercise.bodyArea) || "Øvelse";
+  const small = size < 120;
   return (
-    <svg viewBox="0 0 180 180" width={size} height={size}>
-      {/* Baggrundscirkel */}
-      <circle cx="90" cy="85" r="68" fill={cfg.color} opacity="0.08"/>
-      {/* Glow-ring */}
-      <circle cx="90" cy="85" r="68" fill="none" stroke={cfg.color} strokeWidth="2" opacity="0.2" style={glowStyle}/>
-      {/* Stor emoji */}
-      <text x="90" y="72" textAnchor="middle" fontSize="44">{cfg.icon}</text>
-      {/* Farvet badge */}
-      <rect x="55" y="100" width="70" height="28" rx="14" fill={cfg.color} opacity="0.15"/>
-      <rect x="55" y="100" width="70" height="28" rx="14" fill="none" stroke={cfg.color} strokeWidth="1.5"/>
-      <text x="90" y="119" textAnchor="middle" fontSize="11" fontWeight="700" fill={cfg.color} fontFamily="Inter">{cfg.label}</text>
-      {/* Muskel-label */}
-      <text x="90" y="148" textAnchor="middle" fontSize="10" fill="#64748b" fontFamily="Inter">{exercise?.muscles?.[0] || cfg.bodyPart}</text>
-      {/* Bevægelses-pil */}
-      <path d="M68,80 Q90,55 112,80" fill="none" stroke={cfg.color} strokeWidth="2.5"
-        strokeDasharray="6,4" strokeLinecap="round" style={arrowStyle}/>
-      <polygon points="108,74 116,82 106,86" fill={cfg.color} opacity="0.8"/>
-    </svg>
+    <div style={{width:size,height:small ? size : Math.round(size * 0.68),borderRadius:12,background:"#0D1117",border:"1px dashed #30363d",
+      display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",gap:4,boxSizing:"border-box",padding:4,textAlign:"center"}}>
+      <div style={{color:"#4ECDC4",fontSize:small ? 9 : 15,fontWeight:700,lineHeight:1.2}}>{label}</div>
+      {!small && <div style={{color:"#64748b",fontSize:11}}>Intet billede endnu</div>}
+    </div>
   );
 }
 
@@ -458,25 +424,52 @@ function weaknessByGroup(scores) {
 }
 function exerciseSeconds(ex, hold) { return ex.twoSide ? 2 * hold + SWITCH_SEC : hold; }
 
-// Vægtet tilfældigt udvalg: øvelser der rammer dine svage bevægemønstre vægtes højest
-function makeSession(duration, scores, have, rand = Math.random) {
-  const total = duration * 60;
-  const mult = duration >= 20 ? 2 : duration >= 15 ? 1.5 : duration >= 10 ? 1.2 : 1;
-  const w = weaknessByGroup(scores);
-  const pool = EXERCISES_DB.filter(e => canDo(e, have)).map(e => ({
-    e, weight: 0.4 + e.groups.reduce((a, g, i) => a + g * w[i], 0),
+// Hvilke områder har brugeren trænet, og hvornår? (område = øvelsens hovedområde)
+function lastTrainedByArea(history) {
+  const last = {};
+  (history || []).forEach(h => (h.areas || []).forEach(a => {
+    const t = new Date(h.date).getTime();
+    if (!(a in last) || t > last[a]) last[a] = t;
   }));
+  return last;
+}
+// 0 = nylig trænet, 1 = længe siden / aldrig. Uden historik: neutral (0.5)
+function recencyFor(cat, last, now, hasHistory) {
+  if (!hasHistory) return 0.5;
+  if (!(cat in last)) return 1;
+  return Math.min(1, (now - last[cat]) / (14 * 86400000));
+}
+
+// Udvalget er vægtet tilfældigt (for variation), men HOLDTIDEN er fast ud fra to ting:
+//  - rammer øvelsen et svagt bevægemønster (fra din test)?
+//  - hvor længe er der gået, siden du sidst har trænet området?
+// Højere score = længere hold: 30 / 45 / 60 / 90 sek. (ganges op i længere sessioner)
+function makeSession(duration, scores, have, history, rand = Math.random) {
+  const total = duration * 60;
+  const lenFactor = duration >= 20 ? 1.5 : duration >= 15 ? 1.25 : 1;
+  const w = weaknessByGroup(scores);
+  const last = lastTrainedByArea(history);
+  const now = Date.now();
+  const hasHistory = (history || []).length > 0;
+  const base = EXERCISES_DB.filter(e => canDo(e, have)).map(e => ({
+    e, need: e.groups.reduce((a, g, i) => a + g * w[i], 0), rec: recencyFor(e.category, last, now, hasHistory),
+  }));
+  const maxNeed = Math.max(0.0001, ...base.map(p => p.need));
+  const pool = base.map(p => ({ ...p, pri: p.need / maxNeed, weight: 0.4 + p.need + 0.5 * p.rec }));
   const picked = [];
   let used = 0;
   while (pool.length && used < total * 0.9) {
     const sum = pool.reduce((a, p) => a + p.weight, 0);
     let r = rand() * sum, k = 0;
     for (; k < pool.length - 1; k++) { r -= pool[k].weight; if (r <= 0) break; }
-    const { e } = pool.splice(k, 1)[0];
-    const hold = Math.round(e.hold * mult);
+    const { e, pri, rec } = pool.splice(k, 1)[0];
+    const score = 0.65 * pri + 0.35 * rec;
+    const tier = score < 0.25 ? 30 : score < 0.5 ? 45 : score < 0.75 ? 60 : 90;
+    const hold = Math.round(tier * lenFactor / 5) * 5;
+    const reason = score >= 0.5 ? (0.65 * pri >= 0.35 * rec ? "svagt område" : "længe siden du sidst trænede det") : "";
     const t = exerciseSeconds(e, hold) + GAP_SEC;
     if (used + t > total) { if (total - used < 30) break; continue; }
-    picked.push({ ...e, holdTime: hold, mult });
+    picked.push({ ...e, holdTime: hold, mult: lenFactor, reason });
     used += t;
   }
   return picked;
@@ -595,6 +588,18 @@ function LinkEditor({ link, onSave }) {
   );
 }
 
+// Lille preview i listen: thumbnail fra din YouTube-video, dit billede, ellers automatisk foto, ellers neutral flise
+function ThumbMedia({ exercise, link, size = 64 }) {
+  const [bad, setBad] = useState(false);
+  if (link && /^https?:\/\//i.test(link) && !bad) {
+    const yt = parseYouTube(link);
+    const src = yt ? "https://img.youtube.com/vi/" + yt + "/mqdefault.jpg" : isImageUrl(link) ? link : null;
+    if (src) return <img src={src} alt="" loading="lazy" onError={()=>setBad(true)} style={{width:size,height:size,objectFit:"cover",display:"block"}}/>;
+    return <div style={{width:size,height:size,display:"flex",alignItems:"center",justifyContent:"center",color:"#A78BFA",fontSize:10,fontWeight:700}}>Link</div>;
+  }
+  return <ExerciseIllustration exercise={exercise} size={size} animated={false}/>;
+}
+
 function EquipmentPicker({ selected, onChange }) {
   const set = new Set(selected);
   const toggle = (k) => onChange(set.has(k) ? selected.filter(x => x !== k) : [...selected, k]);
@@ -613,17 +618,23 @@ function EquipmentPicker({ selected, onChange }) {
 // ============================================================
 // ENKELT ØVELSE — timer med side-skift, udstyr, alternativer, eget link
 // ============================================================
+const HOLD_CHOICES = [{ sec: 30, label: "30 sek" }, { sec: 60, label: "1 min" }, { sec: 120, label: "2 min" }, { sec: 180, label: "3 min" }];
+function loadHoldPref() {
+  try { const v = parseInt(localStorage.getItem("ff_hold_pref"), 10); return HOLD_CHOICES.some(c => c.sec === v) ? v : 30; } catch (e) { return 30; }
+}
+
 function SingleExerciseView({ exercise, onBack, onSave, have, link, onSaveLink, onOpenExercise }) {
-  const phases = buildPhases(exercise);
+  const [hold, setHold] = useState(loadHoldPref);
+  const phases = buildPhases(exercise, hold);
   const total = phases.reduce((a, p) => a + p.sec, 0);
-  const t = usePhaseTimer(phases, exercise.id);
+  const t = usePhaseTimer(phases, exercise.id + "-" + hold);
   const [, forcePhoto] = useState(0);
   const missing = missingEquipment(exercise, have);
   const alts = missing.length ? findAlternatives(exercise, have, [], 3) : [];
   const r = 54, circ = 2 * Math.PI * r;
   const progress = 1 - t.remaining / t.phase.sec;
-  const hold = exercise.hold;
 
+  const chooseHold = (sec) => { setHold(sec); try { localStorage.setItem("ff_hold_pref", String(sec)); } catch (e) {} };
   const finish = () => { t.pause(); if (t.elapsed > 0) onSave(t.elapsed); else onBack(); };
   const chip = {fontSize:12,padding:"4px 10px",borderRadius:20};
 
@@ -678,10 +689,21 @@ function SingleExerciseView({ exercise, onBack, onSave, have, link, onSaveLink, 
             ? <span style={{...chip,background:"#1e2530",color:"#94a3b8"}}>Intet udstyr</span>
             : exercise.eq.map(k => <span key={k} style={{...chip,background:have.has(k)?"#1e2530":"rgba(245,158,11,0.12)",color:have.has(k)?"#94a3b8":"#f59e0b"}}>{EQUIP_LABEL[k]}</span>)}
         </div>
-        <div style={{color:"#94a3b8",fontSize:13,lineHeight:1.5}}>
+        <div style={{color:"#94a3b8",fontSize:12,margin:"2px 0 8px"}}>
+          Hvor længe vil du lave øvelsen{exercise.twoSide ? " (pr. side)" : ""}?
+        </div>
+        <div style={{display:"flex",gap:6,marginBottom:10}}>
+          {HOLD_CHOICES.map(c => (
+            <button key={c.sec} onClick={()=>chooseHold(c.sec)} disabled={t.running}
+              style={{flex:1,background:hold===c.sec?"#4ECDC4":"#0D1117",color:hold===c.sec?"#0D1117":"#94a3b8",border:`1px solid ${hold===c.sec?"#4ECDC4":"#30363d"}`,borderRadius:10,padding:"9px 0",fontSize:13,fontWeight:700,cursor:t.running?"not-allowed":"pointer",opacity:t.running&&hold!==c.sec?0.5:1}}>
+              {c.label}
+            </button>
+          ))}
+        </div>
+        <div style={{color:"#64748b",fontSize:12,lineHeight:1.5}}>
           {exercise.twoSide
-            ? `⇄ Begge sider: ${hold} sek. pr. side, med ${SWITCH_SEC} sek. til at skifte (i alt ${total} sek.)`
-            : `Hold i ${hold} sek.`}
+            ? `⇄ Begge sider, ${SWITCH_SEC} sek. til at skifte (i alt ${fmtTime(total)})`
+            : `I alt ${fmtTime(total)}`}
         </div>
       </div>
 
@@ -783,8 +805,8 @@ function DatabaseView({ exercises, have, links, onSelect }) {
           return (
             <button key={ex.id} onClick={()=>onSelect(ex)}
               style={{background:"#161B22",border:"1px solid #21262d",borderRadius:"12px",padding:"12px 14px",textAlign:"left",cursor:"pointer",display:"flex",gap:"12px",alignItems:"center",width:"100%",opacity:ok?1:0.6}}>
-              <div style={{width:"52px",height:"52px",borderRadius:"10px",background:"#0D1117",display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0,overflow:"hidden"}}>
-                <ExerciseIllustration exercise={ex} size={52} animated={false}/>
+              <div style={{width:"64px",height:"64px",borderRadius:"10px",background:"#0D1117",display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0,overflow:"hidden"}}>
+                <ThumbMedia exercise={ex} link={links && links[ex.id]} size={64}/>
               </div>
               <div style={{flex:1,minWidth:0}}>
                 <div style={{color:"#e2e8f0",fontSize:"14px",fontWeight:"700",marginBottom:"3px",lineHeight:"1.3"}}>{ex.name}</div>
@@ -792,7 +814,7 @@ function DatabaseView({ exercises, have, links, onSelect }) {
                 <div style={{display:"flex",gap:6,flexWrap:"wrap",marginTop:4}}>
                   {ex.twoSide && <span style={{fontSize:10,color:"#4ECDC4"}}>⇄ begge sider</span>}
                   {ex.eq.map(k => <span key={k} style={{fontSize:10,color:have.has(k)?"#64748b":"#f59e0b"}}>{EQUIP_LABEL[k]}</span>)}
-                  {links && links[ex.id] && <span style={{fontSize:10,color:"#A78BFA"}}>🔗 eget link</span>}
+                  {links && links[ex.id] && <span style={{fontSize:10,color:"#A78BFA"}}>eget link</span>}
                 </div>
               </div>
               <span style={{color:"#30363d",fontSize:"18px",flexShrink:0}}>›</span>
@@ -1020,7 +1042,7 @@ function FlexFlowApp() {
     if (!alt) return;
     const mult = cur.mult || 1;
     const next = [...session];
-    next[sessionIdx] = { ...alt, holdTime: Math.round(alt.hold * mult), mult };
+    next[sessionIdx] = { ...alt, holdTime: cur.holdTime, mult, reason: cur.reason };
     setSession(next);
   };
   const logout = async () => {
@@ -1053,7 +1075,7 @@ function FlexFlowApp() {
     curEx ? curEx.id + "-" + sessionIdx : "none"
   );
 
-  const buildSession = (duration, scores) => makeSession(duration, scores, haveSet(user));
+  const buildSession = (duration, scores) => makeSession(duration, scores, haveSet(user), user.history);
 
   const completeSession = () => {
     clearInterval(sessionTickRef.current);
@@ -1500,7 +1522,11 @@ function FlexFlowApp() {
               style={{background:"none",border:"none",color:"#64748b",fontSize:"11px",cursor:"pointer",textDecoration:"underline",marginTop:"6px"}}>
               {isPhotoHidden(ex.id) ? "Vis billede igen" : "Forkert billede? Skjul det"}
             </button>}
-            <h2 style={{color:"#e2e8f0",fontSize:"17px",fontWeight:"800",margin:"10px 0 6px",textAlign:"center"}}>{ex.name}</h2>
+            <h2 style={{color:"#e2e8f0",fontSize:"17px",fontWeight:"800",margin:"10px 0 4px",textAlign:"center"}}>{ex.name}</h2>
+            <div style={{color:"#64748b",fontSize:12,marginBottom:8,textAlign:"center"}}>
+              {ex.holdTime} sek{ex.twoSide ? " pr. side" : ""}
+              {ex.reason ? <span style={{color:"#FFD93D"}}> · længere hold: {ex.reason}</span> : null}
+            </div>
             <div style={{display:"flex",gap:"6px",flexWrap:"wrap",justifyContent:"center"}}>
               {ex.muscles.map(m=>(
                 <span key={m} style={{background:"rgba(78,205,196,0.1)",color:"#4ECDC4",fontSize:"11px",padding:"3px 8px",borderRadius:"20px",border:"1px solid rgba(78,205,196,0.2)"}}>{m}</span>
@@ -1729,11 +1755,11 @@ function FlexFlowApp() {
     <div style={{minHeight:"100vh",background:"#0D1117",fontFamily:"'Inter',system-ui,sans-serif",maxWidth:"500px",margin:"0 auto",position:"relative"}}>
       <StretchStyleTag />
       <div style={{paddingBottom:"80px"}}>
-        {view === "home" && <HomeView />}
-        {view === "test" && <TestView />}
+        {view === "home" && HomeView()}
+        {view === "test" && TestView()}
         {view === "profile" && <ProfileView />}
-        {view === "session" && <SessionView />}
-        {view === "stats" && <StatsView />}
+        {view === "session" && SessionView()}
+        {view === "stats" && StatsView()}
         {view === "database" && (
           <DatabaseView
             exercises={EXERCISES_DB}
